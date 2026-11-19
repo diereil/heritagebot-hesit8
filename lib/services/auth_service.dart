@@ -2,12 +2,134 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_facebook_auth/flutter_facebook_auth.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
+class FacebookLinkRequiredException implements Exception {
+  final String email;
+
+  const FacebookLinkRequiredException(this.email);
+
+  @override
+  String toString() {
+    final safeEmail = email.trim();
+    final accountText = safeEmail.isEmpty ? 'this email address' : safeEmail;
+
+    return 'A HeritageBot account already exists for $accountText using another sign-in method. '
+        'Sign in with Continue with Gmail or your email/password using the same email. '
+        'HeritageBot will link Facebook to that existing account automatically.';
+  }
+}
+
+class FacebookLinkEmailMismatchException implements Exception {
+  final String expectedEmail;
+  final String signedInEmail;
+
+  const FacebookLinkEmailMismatchException({
+    required this.expectedEmail,
+    required this.signedInEmail,
+  });
+
+  @override
+  String toString() {
+    return 'Facebook is waiting to be linked to $expectedEmail, but you signed in as '
+        '$signedInEmail. Please use the same email address for both accounts.';
+  }
+}
+
 class AuthService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
 
-  Stream<User?> authChanges() {
-    return _auth.authStateChanges();
+  // Keep the pending Facebook credential shared across AuthService instances.
+  // AuthGate can rebuild the login screen as Firebase auth state changes, so an
+  // instance-only field can lose the pending link before it is completed.
+  static OAuthCredential? _pendingFacebookCredential;
+  static String? _pendingFacebookEmail;
+
+  void _clearPendingFacebookLink() {
+    _pendingFacebookCredential = null;
+    _pendingFacebookEmail = null;
   }
+
+  Future<void> _linkPendingFacebookCredentialIfPossible() async {
+    final pendingCredential = _pendingFacebookCredential;
+
+    if (pendingCredential == null) {
+      return;
+    }
+
+    final user = _auth.currentUser;
+
+    if (user == null) {
+      throw Exception(
+        'Facebook linking could not continue because the existing HeritageBot account is not signed in.',
+      );
+    }
+
+    final expectedEmail = (_pendingFacebookEmail ?? '').trim().toLowerCase();
+    final signedInEmail = (user.email ?? '').trim().toLowerCase();
+
+    if (expectedEmail.isNotEmpty &&
+        signedInEmail.isNotEmpty &&
+        expectedEmail != signedInEmail) {
+      await _auth.signOut();
+
+      throw FacebookLinkEmailMismatchException(
+        expectedEmail: expectedEmail,
+        signedInEmail: signedInEmail,
+      );
+    }
+
+    try {
+      await user.linkWithCredential(pendingCredential);
+      await user.reload();
+
+      final refreshedUser = _auth.currentUser;
+      final facebookIsLinked =
+          refreshedUser?.providerData.any(
+            (provider) => provider.providerId == 'facebook.com',
+          ) ??
+          false;
+
+      if (!facebookIsLinked) {
+        await _auth.signOut();
+        throw Exception(
+          'Facebook sign-in succeeded, but Firebase did not attach Facebook to the existing HeritageBot account. Please try the linking process again.',
+        );
+      }
+
+      _clearPendingFacebookLink();
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'provider-already-linked') {
+        _clearPendingFacebookLink();
+        return;
+      }
+
+      // Keep the app on the login screen when linking fails instead of allowing
+      // AuthGate to continue with a partially completed sign-in.
+      await _auth.signOut();
+
+      if (e.code == 'credential-already-in-use') {
+        _clearPendingFacebookLink();
+        throw Exception(
+          'This Facebook account is already linked to a different HeritageBot account.',
+        );
+      }
+
+      throw FirebaseAuthException(
+        code: e.code,
+        message:
+            e.message ??
+            'Facebook could not be linked to this HeritageBot account.',
+        credential: e.credential,
+        email: e.email,
+      );
+    } catch (e) {
+      if (_auth.currentUser != null) {
+        await _auth.signOut();
+      }
+      rethrow;
+    }
+  }
+
+  Stream<User?> authChanges() => _auth.authStateChanges();
 
   bool isPasswordUser(User user) {
     return user.providerData.any((info) => info.providerId == 'password');
@@ -22,6 +144,8 @@ class AuthService {
       email: email.trim(),
       password: password,
     );
+
+    await _linkPendingFacebookCredentialIfPossible();
   }
 
   Future<UserCredential> signupWithEmail(
@@ -35,14 +159,11 @@ class AuthService {
     );
 
     final user = credential.user;
-
     if (user != null) {
       final safeName = displayName?.trim() ?? '';
-
       if (safeName.isNotEmpty) {
         await user.updateDisplayName(safeName);
       }
-
       await user.sendEmailVerification();
     }
 
@@ -112,7 +233,6 @@ class AuthService {
     );
 
     await user.reauthenticateWithCredential(credential);
-
     await user.updatePassword(newPassword.trim());
   }
 
@@ -136,7 +256,6 @@ class AuthService {
     await user.reload();
 
     final refreshedUser = _auth.currentUser;
-
     return refreshedUser?.emailVerified ?? false;
   }
 
@@ -160,6 +279,11 @@ class AuthService {
       );
 
       await _auth.signInWithCredential(credential);
+      await _linkPendingFacebookCredentialIfPossible();
+    } on FacebookLinkEmailMismatchException {
+      rethrow;
+    } on FirebaseAuthException {
+      rethrow;
     } catch (e) {
       throw Exception('Google login error: $e');
     }
@@ -175,13 +299,27 @@ class AuthService {
     }
 
     final String token = result.accessToken!.tokenString;
-
     final OAuthCredential credential = FacebookAuthProvider.credential(token);
 
-    await _auth.signInWithCredential(credential);
+    try {
+      await _auth.signInWithCredential(credential);
+      _clearPendingFacebookLink();
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'account-exists-with-different-credential') {
+        // Keep the fresh credential created from the Facebook access token.
+        // This is more reliable than depending on e.credential from the error.
+        _pendingFacebookCredential = credential;
+        _pendingFacebookEmail = e.email?.trim().toLowerCase();
+
+        throw FacebookLinkRequiredException(e.email ?? '');
+      }
+
+      rethrow;
+    }
   }
 
   Future<void> logout() async {
+    _clearPendingFacebookLink();
     await GoogleSignIn.instance.signOut();
     await FacebookAuth.instance.logOut();
     await _auth.signOut();

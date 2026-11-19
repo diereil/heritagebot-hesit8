@@ -19,6 +19,9 @@ import 'firebase_options.dart';
 import 'core/constants/app_colors.dart';
 import 'ui/theme/heritagebot_theme.dart';
 import 'ui/widgets/heritagebot_logo.dart';
+import 'ui/widgets/narrative_reference_links.dart';
+import 'ui/widgets/heritagebot_surfaces.dart';
+export 'ui/widgets/heritagebot_surfaces.dart' show InfoCard, SectionTitle;
 import 'ui/screens/heritage_splash_screen.dart';
 import 'models/community_submission.dart';
 import 'models/heritage_place.dart';
@@ -32,6 +35,9 @@ import 'models/navigation_route.dart';
 import 'services/ai_image_service.dart';
 import 'services/auth_service.dart';
 import 'services/community_submission_service.dart';
+import 'services/story_source_codec.dart';
+import 'services/community_fact_check_service.dart';
+import 'services/narrative_source_formatter.dart';
 import 'services/community_media_service.dart';
 import 'services/journal_service.dart';
 import 'services/heritage_site_service.dart';
@@ -50,7 +56,7 @@ import 'services/system_settings_service.dart';
 import 'services/usage_analytics_service.dart';
 
 const String geminiApiKey = String.fromEnvironment('GEMINI_API_KEY');
-const String geminiModel = 'gemini-3.6-flash';
+const String geminiModel = 'gemini-3.1-flash-lite';
 const String geminiImageModel = 'gemini-3.1-flash-image';
 
 Future<void> main() async {
@@ -70,6 +76,34 @@ Future<void> main() async {
   runApp(const HeritageBotApp());
 }
 
+/// Consistent centered role headers with an icon, while preserving the back button.
+class HeritagePageTitle extends StatelessWidget {
+  final String text;
+  final IconData icon;
+
+  const HeritagePageTitle({super.key, required this.text, required this.icon});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Icon(icon, size: 21, color: AppColors.gold),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class HeritageBotApp extends StatelessWidget {
   const HeritageBotApp({super.key});
 
@@ -79,15 +113,10 @@ class HeritageBotApp extends StatelessWidget {
       title: 'HeritageBot',
       debugShowCheckedModeBanner: false,
       theme: HeritageBotTheme.light,
-      home: const HeritageSplashScreen(
-        nextScreen: AuthGate(),
-      ),
+      home: const HeritageSplashScreen(nextScreen: AuthGate()),
     );
   }
 }
-
-
-
 
 class PlaceImageService {
   static final Map<String, List<String>> _cache = {};
@@ -98,11 +127,7 @@ class PlaceImageService {
   // If a place has fewer than 5 verified files, the carousel shows fewer correct photos instead
   // of forcing 5 inaccurate images.
   static const Map<String, List<String>> _verifiedCommonsFiles = {
-    'uclm': [
-      'File:Chooks Express! at the University Of Cebu Lapu-Lapu and Mandaue (2024-03-23).jpg',
-      'File:Mister Donut at the University Of Cebu Lapu-Lapu and Mandaue (2024-03-23).jpg',
-      'File:University-of-cebu-LM.jpg',
-    ],
+    'uclm': ['File:University-of-cebu-LM.jpg'],
     'casa_gorordo': [
       'File:Night shot of Casa Gorordo.jpg',
       'File:Casa Gorordo Museum 10.jpg',
@@ -454,8 +479,8 @@ String heritageBotTimestamp(int millis) {
   final hour12 = date.hour == 0
       ? 12
       : date.hour > 12
-          ? date.hour - 12
-          : date.hour;
+      ? date.hour - 12
+      : date.hour;
   final minute = date.minute.toString().padLeft(2, '0');
   final period = date.hour >= 12 ? 'PM' : 'AM';
 
@@ -502,12 +527,9 @@ class GeminiStoryService {
     required AppLanguage preferredLanguage,
   }) async {
     if (geminiApiKey.isEmpty) {
-      return _fallbackStory(
-        place,
-        distanceMeters,
-        speedMetersPerSecond,
-        memories,
-        preferredLanguage,
+      return NarrativeSourceFormatter.attach(
+        'Gemini AI is not configured. No historical narrative can be verified without approved source records.',
+        const <HistoricalContent>[],
       );
     }
 
@@ -527,9 +549,7 @@ class GeminiStoryService {
 
     final targetLanguage = preferredLanguage.storyInstruction;
 
-    final knowledgeBase = KnowledgeBaseService(
-      geminiApiKey: geminiApiKey,
-    );
+    final knowledgeBase = KnowledgeBaseService(geminiApiKey: geminiApiKey);
 
     final ragResult = await knowledgeBase.retrieveForSite(
       place: place,
@@ -537,13 +557,39 @@ class GeminiStoryService {
           '${place.name} history cultural significance important events architecture local heritage',
     );
 
-    final retrievedContext = ragResult.context.trim().isEmpty
-        ? place.historicalFacts
-        : ragResult.context.trim();
+    if (ragResult.documents.isEmpty) {
+      return NarrativeSourceFormatter.attach(
+        'No approved, source-linked historical records were retrieved for '
+        '${place.name}. Please ask the HeritageBot administrator to register '
+        'verified references in AI Knowledge Base before generating a '
+        'historical narrative.',
+        const <HistoricalContent>[],
+      );
+    }
 
-    final retrievedSources = ragResult.sourceTitles.isEmpty
-        ? 'HeritageBot site record'
-        : ragResult.sourceTitles.join('; ');
+    // Each source ID corresponds to an actual selected, cited Firestore record.
+    // Only those records are sent to Gemini as historical grounding material.
+    final retrievedContext = ragResult.documents
+        .asMap()
+        .entries
+        .map((entry) {
+          final doc = entry.value;
+          return 'SOURCE_ID: H${entry.key + 1}\n'
+              'PUBLISHER: ${doc.sourceTitle}\n'
+              'URL: ${doc.sourceUrl}\n'
+              'TITLE: ${doc.title}\n'
+              'FACTS: ${doc.content}';
+        })
+        .join('\n\n');
+
+    final retrievedSources = ragResult.documents
+        .asMap()
+        .entries
+        .map(
+          (entry) =>
+              'H${entry.key + 1}: ${entry.value.sourceTitle} — ${entry.value.sourceUrl}',
+        )
+        .join('; ');
 
     final prompt =
         '''
@@ -554,6 +600,7 @@ Generate a context-aware story for the user.
 Place: ${place.name}
 Location: ${place.location}
 Distance from user: ${(distanceMeters / 1000).toStringAsFixed(2)} km
+Within recognized site area: ${distanceMeters <= (place.id == 'uclm' && place.detectionRadiusMeters < 220 ? 220 : place.detectionRadiusMeters)}
 User movement context: $speedText
 
 RETRIEVED VERIFIED CONTEXT:
@@ -576,10 +623,15 @@ STRICT LANGUAGE RULES:
 Content requirements:
 - Use simple, friendly words for tourists and students.
 - Make it immersive and meaningful.
-- Base historical claims only on the RETRIEVED VERIFIED CONTEXT above.
+- Base historical claims ONLY on the SOURCE_ID evidence text above.
+- Attach [H1], [H2], etc. to every historical factual paragraph, using only the IDs of records actually supporting the paragraph.
+- Do not invent source IDs or imply evidence that a source does not contain.
+- Do not add a References section yourself; HeritageBot will assemble it from the cited IDs.
 - Do not invent fake dates, names, events, or unsupported historical claims.
 - If the retrieved context does not support a detail, leave that detail out.
 - If the user has saved memories, connect them gently to the place without treating personal memories as verified historical facts.
+- If within the recognized site area, say the tourist is NOW AT that site, not merely near it.
+- If outside, say the tourist is NEAR the site. Do not claim exact placement without reliable GPS.
 - Keep it around 2 to 4 short paragraphs.
 ''';
 
@@ -608,12 +660,10 @@ Content requirements:
         debugPrint(
           'Gemini narrative generation failed: HTTP ${response.statusCode} ${response.body}',
         );
-        return _fallbackStory(
-          place,
-          distanceMeters,
-          speedMetersPerSecond,
-          memories,
-          preferredLanguage,
+        return NarrativeSourceFormatter.attach(
+          'Source-backed narrative generation is temporarily unavailable. '
+          'Please try again; no historical claims were returned without citations.',
+          const <HistoricalContent>[],
         );
       }
 
@@ -622,6 +672,17 @@ Content requirements:
 
       if (text is String && text.trim().isNotEmpty) {
         final generatedNarrative = text.trim();
+        if (!NarrativeSourceFormatter.hasValidCitations(
+          generatedNarrative,
+          ragResult.documents,
+        )) {
+          return NarrativeSourceFormatter.attach(
+            'The AI response did not provide a valid citation to any '
+            'retrieved historical record. Please regenerate the narrative '
+            'or have an administrator review the knowledge base.',
+            const <HistoricalContent>[],
+          );
+        }
 
         try {
           await AiNarrativeService().recordGeneratedNarrative(
@@ -631,34 +692,44 @@ Content requirements:
             languageCode: preferredLanguage.code,
             modelName: geminiModel,
             retrievalMode: ragResult.retrievalMode,
-            retrievedContentIds: ragResult.documentIds,
-            retrievedSourceTitles: ragResult.sourceTitles,
+            retrievedContentIds: NarrativeSourceFormatter.citedIndexes(
+              generatedNarrative,
+              ragResult.documents.length,
+            ).map((index) => ragResult.documents[index].id).toList(),
+            retrievedSourceTitles:
+                NarrativeSourceFormatter.citedIndexes(
+                      generatedNarrative,
+                      ragResult.documents.length,
+                    )
+                    .map(
+                      (index) =>
+                          '${ragResult.documents[index].sourceTitle} — '
+                          '${ragResult.documents[index].sourceUrl}',
+                    )
+                    .toList(),
             distanceMeters: distanceMeters,
           );
         } catch (_) {
           // Narrative delivery should still succeed if logging is unavailable.
         }
 
-        return generatedNarrative;
+        return NarrativeSourceFormatter.attach(
+          generatedNarrative,
+          ragResult.documents,
+        );
       }
 
-      return _fallbackStory(
-        place,
-        distanceMeters,
-        speedMetersPerSecond,
-        memories,
-        preferredLanguage,
+      return NarrativeSourceFormatter.attach(
+        'Source-backed narrative generation is temporarily unavailable. '
+        'Please try again; no historical claims were returned without citations.',
+        const <HistoricalContent>[],
       );
     } catch (error) {
-      debugPrint(
-        'Gemini narrative generation error: $error',
-      );
-      return _fallbackStory(
-        place,
-        distanceMeters,
-        speedMetersPerSecond,
-        memories,
-        preferredLanguage,
+      debugPrint('Gemini narrative generation error: $error');
+      return NarrativeSourceFormatter.attach(
+        'Source-backed narrative generation is temporarily unavailable. '
+        'Please try again; no historical claims were returned without citations.',
+        const <HistoricalContent>[],
       );
     }
   }
@@ -668,7 +739,11 @@ Content requirements:
     required AppLanguage sourceLanguage,
     required AppLanguage targetLanguage,
   }) async {
-    final cleanedNarrative = narrative.trim();
+    final cleanedNarrative = NarrativeSourceFormatter.storyOnly(narrative);
+    final footerIndex = narrative.lastIndexOf(NarrativeSourceFormatter.marker);
+    final preservedReferences = footerIndex < 0
+        ? ''
+        : narrative.substring(footerIndex);
 
     if (cleanedNarrative.isEmpty) {
       throw Exception('There is no narrative available to translate.');
@@ -679,14 +754,17 @@ Content requirements:
     }
 
     if (geminiApiKey.isEmpty) {
-      throw Exception('The translation service is unavailable because the Gemini API key is missing.');
+      throw Exception(
+        'The translation service is unavailable because the Gemini API key is missing.',
+      );
     }
 
     final uri = Uri.parse(
       'https://generativelanguage.googleapis.com/v1beta/models/$geminiModel:generateContent',
     );
 
-    final prompt = '''
+    final prompt =
+        '''
 You are the translation component of HeritageBot, an AI-based historical narrative generator.
 
 Translate the heritage narrative below from ${sourceLanguage.storyInstruction} into ${targetLanguage.storyInstruction}.
@@ -695,6 +773,7 @@ STRICT TRANSLATION RULES:
 - Return only the translated narrative.
 - Preserve the meaning, historical facts, names, dates, place names, and paragraph structure.
 - Do not add new historical facts, explanations, warnings, headings, citations, or commentary.
+- Keep every [H1], [H2] or other [Hn] source marker unchanged.
 - Do not remove factual information from the original narrative.
 - Keep the same friendly, simple storytelling tone.
 - Write the entire output only in ${targetLanguage.storyInstruction}.
@@ -719,10 +798,7 @@ $cleanedNarrative
                   ],
                 },
               ],
-              'generationConfig': {
-                'temperature': 0.15,
-                'maxOutputTokens': 900,
-              },
+              'generationConfig': {'temperature': 0.15, 'maxOutputTokens': 900},
             }),
           )
           .timeout(const Duration(seconds: 25));
@@ -731,17 +807,33 @@ $cleanedNarrative
         debugPrint(
           'Gemini narrative translation failed: HTTP ${response.statusCode} ${response.body}',
         );
-        throw Exception('HeritageBot could not translate the narrative right now. Please try again.');
+        throw Exception(
+          'HeritageBot could not translate the narrative right now. Please try again.',
+        );
       }
 
       final data = jsonDecode(response.body);
-      final translatedText = data['candidates']?[0]?['content']?['parts']?[0]?['text'];
+      final translatedText =
+          data['candidates']?[0]?['content']?['parts']?[0]?['text'];
 
       if (translatedText is String && translatedText.trim().isNotEmpty) {
-        return translatedText.trim();
+        final cleanedTranslation = translatedText.trim();
+        if (preservedReferences.isNotEmpty &&
+            NarrativeSourceFormatter.citedIndexes(
+              cleanedTranslation,
+              99,
+            ).isEmpty) {
+          throw Exception(
+            'Translation omitted historical citation markers. '
+            'Retry instead of returning uncredited historical claims.',
+          );
+        }
+        return '$cleanedTranslation$preservedReferences';
       }
 
-      throw Exception('HeritageBot did not receive a translated narrative. Please try again.');
+      throw Exception(
+        'HeritageBot did not receive a translated narrative. Please try again.',
+      );
     } catch (error) {
       debugPrint('Gemini narrative translation error: $error');
 
@@ -749,7 +841,9 @@ $cleanedNarrative
         rethrow;
       }
 
-      throw Exception('HeritageBot could not translate the narrative right now. Please try again.');
+      throw Exception(
+        'HeritageBot could not translate the narrative right now. Please try again.',
+      );
     }
   }
 
@@ -776,7 +870,7 @@ $cleanedNarrative
             : 'Wala ka pang naka-save na alaala para sa lugar na ito, ngunit maaari kang magdagdag ng personal na sulat, larawan, o video upang maging mas makabuluhan ang iyong susunod na pagbisita.';
         return '''Kuwento ng Pamana Batay sa Iyong Lokasyon
 
-Malapit ka ngayon sa ${place.name}, na matatagpuan sa ${place.location}. Ito ay humigit-kumulang $distanceKm km mula sa iyong kasalukuyang lokasyon. $movement
+Nasa ${place.name} ka na ngayon, na matatagpuan sa ${place.location}. Ang GPS marker ay humigit-kumulang $distanceKm km mula sa iyong lokasyon. $movement
 
 $fact
 
@@ -793,7 +887,7 @@ $memoryLine''';
             : '아직 이 장소에 저장된 추억이 없습니다. 다음 방문을 더 의미 있게 만들기 위해 개인적인 글, 사진 또는 영상을 추가할 수 있습니다.';
         return '''위치 기반 문화유산 이야기
 
-현재 ${place.location}에 있는 ${place.name} 근처에 있습니다. 현재 위치에서 약 $distanceKm km 떨어져 있습니다. $movement
+현재 ${place.location}의 ${place.name}에 있습니다. 기준 지도 마커까지의 거리는 약 $distanceKm km입니다. $movement
 
 $fact
 
@@ -810,7 +904,7 @@ $memoryLine''';
             : 'この場所にはまだ保存された思い出がありません。次の訪問をより意味のあるものにするために、手紙、写真、または動画を追加できます。';
         return '''位置情報に基づく文化遺産ストーリー
 
-あなたは現在、${place.location}にある${place.name}の近くにいます。現在地から約$distanceKm km離れています。$movement
+あなたは現在、${place.location}にある${place.name}にいます。基準となる地図のマーカーまでは約$distanceKm kmです。$movement
 
 $fact
 
@@ -827,7 +921,7 @@ $memoryLine''';
             : '你还没有为这个地点保存回忆，但你可以添加个人文字、照片或视频，让下一次参观更有意义。';
         return '''基于位置的文化遗产故事
 
-你现在靠近位于${place.location}的${place.name}。它距离你当前的位置约 $distanceKm 公里。$movement
+你现在位于${place.location}的${place.name}。参考地图标记距离当前位置约 $distanceKm 公里。$movement
 
 $fact
 
@@ -844,7 +938,7 @@ $memoryLine''';
             : 'Je hebt nog geen herinneringen voor deze plaats opgeslagen, maar je kunt een persoonlijke tekst, foto of video toevoegen om je volgende bezoek betekenisvoller te maken.';
         return '''Locatiebewust erfgoedverhaal
 
-Je bent in de buurt van ${place.name}, gelegen aan ${place.location}. Het is ongeveer $distanceKm km verwijderd van je huidige locatie. $movement
+Je bent nu bij ${place.name}, gelegen aan ${place.location}. De referentiemarkering op de kaart ligt ongeveer $distanceKm km van je positie. $movement
 
 $fact
 
@@ -861,7 +955,7 @@ $memoryLine''';
             : 'Aún no tienes recuerdos guardados para este lugar, pero puedes agregar una carta personal, una foto o un video para que tu próxima visita sea más significativa.';
         return '''Historia patrimonial basada en tu ubicación
 
-Estás cerca de ${place.name}, ubicado en ${place.location}. Se encuentra aproximadamente a $distanceKm km de tu ubicación actual. $movement
+Ahora estás en ${place.name}, ubicado en ${place.location}. El marcador de referencia del mapa está aproximadamente a $distanceKm km de tu posición. $movement
 
 $fact
 
@@ -878,7 +972,7 @@ $memoryLine''';
             : 'You do not have saved memories for this place yet, but you can add a personal letter, picture, or video to make your next visit more meaningful.';
         return '''Context-Aware Heritage Story
 
-You are near ${place.name}, located in ${place.location}. It is around $distanceKm km from your current position. $movement
+You are now at ${place.name}, located in ${place.location}. The reference map marker is around $distanceKm km from your current position. $movement
 
 $fact
 
@@ -973,8 +1067,6 @@ $memoryLine''';
     return facts[place.id]?[code] ?? place.historicalFacts;
   }
 }
-
-
 
 class LocationService {
   Future<void> ensurePermission() async {
@@ -1122,7 +1214,12 @@ class RoleLoadErrorScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Account Error')),
+      appBar: AppBar(
+        title: const HeritagePageTitle(
+          text: 'Account Error',
+          icon: Icons.error_outline_rounded,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -1133,10 +1230,7 @@ class RoleLoadErrorScreen extends StatelessWidget {
                 'HeritageBot could not load your account role from Cloud Firestore. Check your internet connection and try again.',
           ),
           const SizedBox(height: 12),
-          Text(
-            message,
-            style: const TextStyle(color: Colors.black54),
-          ),
+          Text(message, style: const TextStyle(color: AppColors.textMuted)),
           const SizedBox(height: 20),
           ElevatedButton.icon(
             onPressed: () async {
@@ -1160,7 +1254,12 @@ class AccountStatusScreen extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Account Status')),
+      appBar: AppBar(
+        title: const HeritagePageTitle(
+          text: 'Account Status',
+          icon: Icons.manage_accounts_rounded,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -1262,7 +1361,12 @@ class _RoleSetupScreenState extends State<RoleSetupScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Choose Account Type')),
+      appBar: AppBar(
+        title: const HeritagePageTitle(
+          text: 'Choose Account Type',
+          icon: Icons.badge_rounded,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -1354,8 +1458,7 @@ class _ContributorDashboardScreenState
     extends State<ContributorDashboardScreen> {
   final CommunitySubmissionService _submissionService =
       CommunitySubmissionService();
-  final CommunityMediaService _mediaService =
-      CommunityMediaService();
+  final CommunityMediaService _mediaService = CommunityMediaService();
 
   late Future<List<CommunitySubmission>> _submissionsFuture;
 
@@ -1377,9 +1480,7 @@ class _ContributorDashboardScreenState
   Future<void> _openSubmitScreen() async {
     final created = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(
-        builder: (_) => const SubmitCommunityStoryScreen(),
-      ),
+      MaterialPageRoute(builder: (_) => SubmitCommunityStoryScreen()),
     );
 
     if (created == true && mounted) {
@@ -1391,9 +1492,7 @@ class _ContributorDashboardScreenState
     final updated = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) => EditCommunityStoryScreen(
-          submission: submission,
-        ),
+        builder: (_) => EditCommunityStoryScreen(submission: submission),
       ),
     );
 
@@ -1407,18 +1506,18 @@ class _ContributorDashboardScreenState
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
-          title: const Text('Delete Submission?'),
+          title: Text('Delete Submission?'),
           content: Text(
             'Delete "${submission.title}"? Only pending submissions can be deleted.',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('Cancel'),
+              child: Text('Cancel'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext, true),
-              child: const Text('Delete'),
+              child: Text('Delete'),
             ),
           ],
         );
@@ -1437,7 +1536,7 @@ class _ContributorDashboardScreenState
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           content: Text('Submission deleted.'),
           behavior: SnackBarBehavior.floating,
         ),
@@ -1472,219 +1571,299 @@ class _ContributorDashboardScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Community Contributor'),
+        title: const HeritagePageTitle(
+          text: 'Community Contributor',
+          icon: Icons.groups_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
             onPressed: _refresh,
-            icon: const Icon(Icons.refresh_rounded),
+            icon: Icon(Icons.refresh_rounded),
           ),
+          SizedBox(width: 6),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _openSubmitScreen,
-        icon: const Icon(Icons.add_rounded),
-        label: const Text('Submit Story'),
+      floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
+      floatingActionButton: Padding(
+        padding: EdgeInsets.symmetric(horizontal: 24),
+        child: SizedBox(
+          width: double.infinity,
+          height: 56,
+          child: FloatingActionButton.extended(
+            heroTag: 'submit-community-story',
+            onPressed: _openSubmitScreen,
+            icon: Icon(Icons.add_rounded),
+            label: Text(
+              'Submit Story',
+              style: TextStyle(fontWeight: FontWeight.w900),
+            ),
+          ),
+        ),
       ),
-      body: RefreshIndicator(
-        onRefresh: _refresh,
-        child: FutureBuilder<List<CommunitySubmission>>(
-          future: _submissionsFuture,
-          builder: (context, snapshot) {
-            if (snapshot.connectionState == ConnectionState.waiting) {
+      body: HeritageScreenBackground(
+        child: RefreshIndicator(
+          onRefresh: _refresh,
+          color: AppColors.gold,
+          backgroundColor: AppColors.surface,
+          child: FutureBuilder<List<CommunitySubmission>>(
+            future: _submissionsFuture,
+            builder: (context, snapshot) {
+              if (snapshot.connectionState == ConnectionState.waiting) {
+                return ListView(
+                  physics: AlwaysScrollableScrollPhysics(),
+                  children: [
+                    SizedBox(height: 220),
+                    Center(child: CircularProgressIndicator()),
+                  ],
+                );
+              }
+
+              if (snapshot.hasError) {
+                return ListView(
+                  physics: AlwaysScrollableScrollPhysics(),
+                  padding: EdgeInsets.fromLTRB(18, 18, 18, 120),
+                  children: [
+                    InfoCard(
+                      icon: Icons.cloud_off_rounded,
+                      title: 'Could Not Load Submissions',
+                      body:
+                          'HeritageBot could not load your community story submissions from Cloud Firestore.',
+                    ),
+                    SizedBox(height: 12),
+                    Text(
+                      snapshot.error.toString(),
+                      style: TextStyle(color: AppColors.textMuted),
+                    ),
+                  ],
+                );
+              }
+
+              final submissions = snapshot.data ?? [];
+
               return ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
+                physics: AlwaysScrollableScrollPhysics(),
+                padding: EdgeInsets.fromLTRB(18, 16, 18, 132),
                 children: [
-                  SizedBox(height: 220),
-                  Center(child: CircularProgressIndicator()),
-                ],
-              );
-            }
-
-            if (snapshot.hasError) {
-              return ListView(
-                physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.all(18),
-                children: [
-                  const InfoCard(
-                    icon: Icons.cloud_off_rounded,
-                    title: 'Could Not Load Submissions',
-                    body:
-                        'HeritageBot could not load your community story submissions from Cloud Firestore.',
+                  SectionTitle(
+                    title: 'Community Contributions',
+                    subtitle:
+                        'Share local heritage stories for administrator review and track your contributions.',
                   ),
-                  const SizedBox(height: 12),
-                  Text(
-                    snapshot.error.toString(),
-                    style: const TextStyle(color: Colors.black54),
-                  ),
-                ],
-              );
-            }
-
-            final submissions = snapshot.data ?? const [];
-
-            return ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(18, 18, 18, 100),
-              children: [
-                const SectionTitle(
-                  title: 'Community Contributions',
-                  subtitle:
-                      'Submit local heritage stories for administrator review and track whether they are Pending, Approved, or Rejected.',
-                ),
-                const SizedBox(height: 14),
-                const SectionTitle(
-                  title: 'My Submissions',
-                  subtitle:
-                      'Administrator feedback will appear here after review.',
-                ),
-                const SizedBox(height: 12),
-                if (submissions.isEmpty)
-                  const InfoCard(
-                    icon: Icons.inbox_rounded,
-                    title: 'No Submissions Yet',
+                  SizedBox(height: 18),
+                  InfoCard(
+                    icon: Icons.edit_note_rounded,
+                    title: 'My Submissions',
                     body:
-                        'Tap the + Submit Story button to send your first local heritage contribution.',
-                  )
-                else
-                  ...submissions.map(
-                    (submission) => Card(
-                      margin: const EdgeInsets.only(bottom: 14),
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Icon(
-                                  _statusIcon(submission.status),
-                                  color: AppColors.brown,
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        submission.title,
-                                        style: const TextStyle(
-                                          fontSize: 17,
-                                          fontWeight: FontWeight.w900,
-                                          color: AppColors.deepBrown,
-                                        ),
+                        'Track Pending, Approved, or Rejected stories and review administrator feedback.',
+                  ),
+                  SizedBox(height: 16),
+                  if (submissions.isEmpty)
+                    Container(
+                      padding: EdgeInsets.fromLTRB(20, 28, 20, 28),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [AppColors.card, AppColors.surface],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                        borderRadius: BorderRadius.circular(26),
+                        border: Border.all(color: AppColors.line),
+                      ),
+                      child: Column(
+                        children: [
+                          Icon(
+                            Icons.auto_stories_rounded,
+                            size: 58,
+                            color: AppColors.gold,
+                          ),
+                          SizedBox(height: 14),
+                          Text(
+                            'No Submissions Yet',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
+                          SizedBox(height: 8),
+                          Text(
+                            'Share your first local heritage story using the Submit Story button below.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: AppColors.textMuted,
+                              height: 1.45,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    ...submissions.map(
+                      (submission) => Card(
+                        margin: EdgeInsets.only(bottom: 14),
+                        child: Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Container(
+                                    width: 42,
+                                    height: 42,
+                                    decoration: BoxDecoration(
+                                      color: AppColors.gold.withValues(
+                                        alpha: 0.12,
                                       ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        submission.heritagePlaceName,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.w700,
-                                          color: Colors.black54,
-                                        ),
-                                      ),
-                                    ],
+                                      borderRadius: BorderRadius.circular(13),
+                                    ),
+                                    child: Icon(
+                                      _statusIcon(submission.status),
+                                      color: AppColors.gold,
+                                    ),
                                   ),
+                                  SizedBox(width: 11),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          submission.title,
+                                          style: TextStyle(
+                                            fontSize: 17,
+                                            fontWeight: FontWeight.w900,
+                                            color: AppColors.textPrimary,
+                                          ),
+                                        ),
+                                        SizedBox(height: 4),
+                                        Text(
+                                          submission.heritagePlaceName,
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w700,
+                                            color: AppColors.textMuted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.gold.withValues(
+                                        alpha: 0.12,
+                                      ),
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(
+                                        color: AppColors.gold.withValues(
+                                          alpha: 0.24,
+                                        ),
+                                      ),
+                                    ),
+                                    child: Text(
+                                      CommunitySubmissionStatus.label(
+                                        submission.status,
+                                      ),
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w900,
+                                        color: AppColors.gold,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              SizedBox(height: 12),
+                              Text(
+                                StorySourceCodec.contentOnly(submission.story),
+                                maxLines: 5,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  height: 1.45,
+                                  color: AppColors.textMuted,
                                 ),
+                              ),
+                              if (submission.imageUrls.isNotEmpty ||
+                                  submission.videoUrls.isNotEmpty) ...[
+                                SizedBox(height: 12),
+                                Wrap(
+                                  spacing: 12,
+                                  runSpacing: 8,
+                                  children: [
+                                    if (submission.imageUrls.isNotEmpty)
+                                      _AttachmentCount(
+                                        icon: Icons.photo_library_rounded,
+                                        label:
+                                            '${submission.imageUrls.length} photo${submission.imageUrls.length == 1 ? '' : 's'}',
+                                      ),
+                                    if (submission.videoUrls.isNotEmpty)
+                                      _AttachmentCount(
+                                        icon: Icons.video_library_rounded,
+                                        label:
+                                            '${submission.videoUrls.length} video${submission.videoUrls.length == 1 ? '' : 's'}',
+                                      ),
+                                  ],
+                                ),
+                              ],
+                              if (submission.adminFeedback
+                                  .trim()
+                                  .isNotEmpty) ...[
+                                SizedBox(height: 14),
                                 Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 6,
-                                  ),
+                                  width: double.infinity,
+                                  padding: EdgeInsets.all(12),
                                   decoration: BoxDecoration(
-                                    color: AppColors.gold.withOpacity(0.18),
-                                    borderRadius: BorderRadius.circular(999),
+                                    color: AppColors.surfaceMuted,
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(color: AppColors.line),
                                   ),
                                   child: Text(
-                                    CommunitySubmissionStatus.label(
-                                      submission.status,
-                                    ),
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w900,
-                                      color: AppColors.brown,
+                                    'Admin Feedback: ${submission.adminFeedback}',
+                                    style: TextStyle(
+                                      color: AppColors.textPrimary,
+                                      fontWeight: FontWeight.w700,
                                     ),
                                   ),
                                 ),
                               ],
-                            ),
-                            const SizedBox(height: 12),
-                            Text(
-                              submission.story,
-                              maxLines: 5,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(height: 1.45),
-                            ),
-                            if (submission.imageUrls.isNotEmpty ||
-                                submission.videoUrls.isNotEmpty) ...[
-                              const SizedBox(height: 12),
-                              Wrap(
-                                spacing: 12,
-                                runSpacing: 8,
-                                children: [
-                                  if (submission.imageUrls.isNotEmpty)
-                                    _AttachmentCount(
-                                      icon: Icons.photo_library_rounded,
-                                      label:
-                                          '${submission.imageUrls.length} photo${submission.imageUrls.length == 1 ? '' : 's'}',
+                              if (submission.status ==
+                                  CommunitySubmissionStatus.pending) ...[
+                                SizedBox(height: 10),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    TextButton.icon(
+                                      onPressed: () =>
+                                          _editSubmission(submission),
+                                      icon: Icon(Icons.edit_rounded),
+                                      label: Text('Edit'),
                                     ),
-                                  if (submission.videoUrls.isNotEmpty)
-                                    _AttachmentCount(
-                                      icon: Icons.video_library_rounded,
-                                      label:
-                                          '${submission.videoUrls.length} video${submission.videoUrls.length == 1 ? '' : 's'}',
+                                    SizedBox(width: 6),
+                                    TextButton.icon(
+                                      onPressed: () =>
+                                          _deleteSubmission(submission),
+                                      icon: Icon(Icons.delete_outline_rounded),
+                                      label: Text('Delete'),
                                     ),
-                                ],
-                              ),
-                            ],
-                            if (submission.adminFeedback.trim().isNotEmpty) ...[
-                              const SizedBox(height: 14),
-                              Container(
-                                width: double.infinity,
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: AppColors.bg,
-                                  borderRadius: BorderRadius.circular(14),
+                                  ],
                                 ),
-                                child: Text(
-                                  'Admin Feedback: ${submission.adminFeedback}',
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ),
+                              ],
                             ],
-                            if (submission.status ==
-                                CommunitySubmissionStatus.pending) ...[
-                              const SizedBox(height: 10),
-                              Row(
-                                mainAxisAlignment: MainAxisAlignment.end,
-                                children: [
-                                  TextButton.icon(
-                                    onPressed: () =>
-                                        _editSubmission(submission),
-                                    icon: const Icon(Icons.edit_rounded),
-                                    label: const Text('Edit'),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  TextButton.icon(
-                                    onPressed: () =>
-                                        _deleteSubmission(submission),
-                                    icon: const Icon(Icons.delete_outline_rounded),
-                                    label: const Text('Delete'),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-              ],
-            );
-          },
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -1694,18 +1873,14 @@ class _ContributorDashboardScreenState
 class EditCommunityStoryScreen extends StatefulWidget {
   final CommunitySubmission submission;
 
-  const EditCommunityStoryScreen({
-    super.key,
-    required this.submission,
-  });
+  const EditCommunityStoryScreen({super.key, required this.submission});
 
   @override
   State<EditCommunityStoryScreen> createState() =>
       _EditCommunityStoryScreenState();
 }
 
-class _EditCommunityStoryScreenState
-    extends State<EditCommunityStoryScreen> {
+class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
   final CommunitySubmissionService _submissionService =
       CommunitySubmissionService();
   final CommunityMediaService _mediaService = CommunityMediaService();
@@ -1713,6 +1888,9 @@ class _EditCommunityStoryScreenState
 
   late final TextEditingController titleController;
   late final TextEditingController storyController;
+  late final TextEditingController sourceTitleController;
+  late final TextEditingController sourceUrlController;
+  late final TextEditingController sourceNotesController;
 
   String? selectedPlaceId;
   bool saving = false;
@@ -1727,11 +1905,17 @@ class _EditCommunityStoryScreenState
   void initState() {
     super.initState();
 
-    titleController = TextEditingController(
-      text: widget.submission.title,
-    );
+    titleController = TextEditingController(text: widget.submission.title);
     storyController = TextEditingController(
-      text: widget.submission.story,
+      text: StorySourceCodec.contentOnly(widget.submission.story),
+    );
+    final priorSource = StorySourceCodec.extract(widget.submission.story);
+    sourceTitleController = TextEditingController(
+      text: priorSource?.title ?? '',
+    );
+    sourceUrlController = TextEditingController(text: priorSource?.url ?? '');
+    sourceNotesController = TextEditingController(
+      text: priorSource?.notes ?? '',
     );
 
     final hasExistingPlace = officialHeritagePlaces.any(
@@ -1741,8 +1925,8 @@ class _EditCommunityStoryScreenState
     selectedPlaceId = hasExistingPlace
         ? widget.submission.heritagePlaceId
         : (officialHeritagePlaces.isNotEmpty
-            ? officialHeritagePlaces.first.id
-            : null);
+              ? officialHeritagePlaces.first.id
+              : null);
 
     existingImageUrls = List<String>.of(widget.submission.imageUrls);
     existingVideoUrls = List<String>.of(widget.submission.videoUrls);
@@ -1752,6 +1936,9 @@ class _EditCommunityStoryScreenState
   void dispose() {
     titleController.dispose();
     storyController.dispose();
+    sourceTitleController.dispose();
+    sourceUrlController.dispose();
+    sourceNotesController.dispose();
     super.dispose();
   }
 
@@ -1761,30 +1948,24 @@ class _EditCommunityStoryScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
   Future<void> _pickEditPhotos() async {
     if (saving) return;
 
-    final remaining = CommunityMediaService.maxImages -
+    final remaining =
+        CommunityMediaService.maxImages -
         existingImageUrls.length -
         newImages.length;
 
     if (remaining <= 0) {
-      _showMessage(
-        'This submission already has the maximum number of photos.',
-      );
+      _showMessage('This submission already has the maximum number of photos.');
       return;
     }
 
-    final picked = await _imagePicker.pickMultiImage(
-      imageQuality: 88,
-    );
+    final picked = await _imagePicker.pickMultiImage(imageQuality: 88);
 
     if (picked.isEmpty || !mounted) return;
 
@@ -1796,14 +1977,13 @@ class _EditCommunityStoryScreenState
   Future<void> _pickEditVideo() async {
     if (saving) return;
 
-    final remaining = CommunityMediaService.maxVideos -
+    final remaining =
+        CommunityMediaService.maxVideos -
         existingVideoUrls.length -
         newVideos.length;
 
     if (remaining <= 0) {
-      _showMessage(
-        'This submission already has the maximum number of videos.',
-      );
+      _showMessage('This submission already has the maximum number of videos.');
       return;
     }
 
@@ -1827,6 +2007,16 @@ class _EditCommunityStoryScreenState
 
     final title = titleController.text.trim();
     final story = storyController.text.trim();
+    final reference = StorySource(
+      title: sourceTitleController.text.trim(),
+      url: sourceUrlController.text.trim(),
+      notes: sourceNotesController.text.trim(),
+    );
+    final sourceError = StorySourceCodec.validationError(reference);
+    if (sourceError != null) {
+      _showMessage(sourceError);
+      return;
+    }
 
     if (selectedPlaceId == null) {
       _showMessage('Please choose a heritage place.');
@@ -1834,7 +2024,9 @@ class _EditCommunityStoryScreenState
     }
 
     if (title.length < 5) {
-      _showMessage('Please enter a clear story title with at least 5 characters.');
+      _showMessage(
+        'Please enter a clear story title with at least 5 characters.',
+      );
       return;
     }
 
@@ -1876,15 +2068,9 @@ class _EditCommunityStoryScreenState
         heritagePlaceId: place.id,
         heritagePlaceName: place.name,
         title: title,
-        story: story,
-        imageUrls: [
-          ...existingImageUrls,
-          ...uploadedImages,
-        ],
-        videoUrls: [
-          ...existingVideoUrls,
-          ...uploadedVideos,
-        ],
+        story: StorySourceCodec.compose(story, reference),
+        imageUrls: [...existingImageUrls, ...uploadedImages],
+        videoUrls: [...existingVideoUrls, ...uploadedVideos],
       );
 
       if (!mounted) return;
@@ -1920,7 +2106,10 @@ class _EditCommunityStoryScreenState
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Edit Submission'),
+        title: const HeritagePageTitle(
+          text: 'Edit Submission',
+          icon: Icons.edit_note_rounded,
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.all(18),
@@ -1942,10 +2131,7 @@ class _EditCommunityStoryScreenState
                 .map(
                   (place) => DropdownMenuItem<String>(
                     value: place.id,
-                    child: Text(
-                      place.name,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: Text(place.name, overflow: TextOverflow.ellipsis),
                   ),
                 )
                 .toList(),
@@ -1975,8 +2161,42 @@ class _EditCommunityStoryScreenState
             decoration: inputDecoration(
               label: 'Heritage Story',
               icon: Icons.history_edu_rounded,
-            ).copyWith(
-              alignLabelWithHint: true,
+            ).copyWith(alignLabelWithHint: true),
+          ),
+          const SizedBox(height: 18),
+          const SectionTitle(
+            title: 'Story References',
+            subtitle:
+                'Required: cite the publication, museum, official website, or oral-history interview.',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: sourceTitleController,
+            enabled: !saving,
+            decoration: inputDecoration(
+              label: 'Source / Interviewee Name',
+              icon: Icons.menu_book_rounded,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: sourceUrlController,
+            enabled: !saving,
+            keyboardType: TextInputType.url,
+            decoration: inputDecoration(
+              label: 'Source URL (if published online)',
+              icon: Icons.link_rounded,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: sourceNotesController,
+            enabled: !saving,
+            minLines: 2,
+            maxLines: 4,
+            decoration: inputDecoration(
+              label: 'Source Details / Oral Interview Date',
+              icon: Icons.notes_rounded,
             ),
           ),
           const SizedBox(height: 18),
@@ -2003,7 +2223,7 @@ class _EditCommunityStoryScreenState
                         errorBuilder: (_, __, ___) => Container(
                           width: 88,
                           height: 88,
-                          color: Colors.black12,
+                          color: AppColors.surfaceMuted,
                           alignment: Alignment.center,
                           child: const Icon(Icons.broken_image_rounded),
                         ),
@@ -2013,7 +2233,7 @@ class _EditCommunityStoryScreenState
                       top: 2,
                       right: 2,
                       child: Material(
-                        color: Colors.black54,
+                        color: AppColors.textMuted,
                         shape: const CircleBorder(),
                         child: InkWell(
                           customBorder: const CircleBorder(),
@@ -2128,9 +2348,7 @@ class _EditCommunityStoryScreenState
                     ),
                   )
                 : const Icon(Icons.save_rounded),
-            label: Text(
-              saving ? 'Saving...' : 'Save Changes',
-            ),
+            label: Text(saving ? 'Saving...' : 'Save Changes'),
             style: mainButtonStyle(),
           ),
         ],
@@ -2143,27 +2361,20 @@ class _AttachmentCount extends StatelessWidget {
   final IconData icon;
   final String label;
 
-  const _AttachmentCount({
-    required this.icon,
-    required this.label,
-  });
+  const _AttachmentCount({required this.icon, required this.label});
 
   @override
   Widget build(BuildContext context) {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(
-          icon,
-          size: 18,
-          color: AppColors.brown,
-        ),
+        Icon(icon, size: 18, color: AppColors.brown),
         const SizedBox(width: 5),
         Text(
           label,
           style: const TextStyle(
             fontWeight: FontWeight.w800,
-            color: Colors.black54,
+            color: AppColors.textMuted,
           ),
         ),
       ],
@@ -2189,6 +2400,9 @@ class _SubmitCommunityStoryScreenState
 
   final TextEditingController titleController = TextEditingController();
   final TextEditingController storyController = TextEditingController();
+  final TextEditingController sourceTitleController = TextEditingController();
+  final TextEditingController sourceUrlController = TextEditingController();
+  final TextEditingController sourceNotesController = TextEditingController();
 
   final List<XFile> selectedImages = [];
   final List<XFile> selectedVideos = [];
@@ -2231,8 +2445,7 @@ class _SubmitCommunityStoryScreenState
   Future<void> _pickPhotos() async {
     if (submitting) return;
 
-    final remaining =
-        CommunityMediaService.maxImages - selectedImages.length;
+    final remaining = CommunityMediaService.maxImages - selectedImages.length;
 
     if (remaining <= 0) {
       _showMessage(
@@ -2242,9 +2455,7 @@ class _SubmitCommunityStoryScreenState
     }
 
     try {
-      final picked = await _imagePicker.pickMultiImage(
-        imageQuality: 88,
-      );
+      final picked = await _imagePicker.pickMultiImage(imageQuality: 88);
 
       if (picked.isEmpty || !mounted) return;
 
@@ -2294,6 +2505,9 @@ class _SubmitCommunityStoryScreenState
   void dispose() {
     titleController.dispose();
     storyController.dispose();
+    sourceTitleController.dispose();
+    sourceUrlController.dispose();
+    sourceNotesController.dispose();
     super.dispose();
   }
 
@@ -2302,6 +2516,16 @@ class _SubmitCommunityStoryScreenState
 
     final title = titleController.text.trim();
     final story = storyController.text.trim();
+    final reference = StorySource(
+      title: sourceTitleController.text.trim(),
+      url: sourceUrlController.text.trim(),
+      notes: sourceNotesController.text.trim(),
+    );
+    final sourceError = StorySourceCodec.validationError(reference);
+    if (sourceError != null) {
+      _showMessage(sourceError);
+      return;
+    }
 
     if (selectedPlaceId == null) {
       _showMessage('Please choose a heritage place.');
@@ -2309,7 +2533,9 @@ class _SubmitCommunityStoryScreenState
     }
 
     if (title.length < 5) {
-      _showMessage('Please enter a clear story title with at least 5 characters.');
+      _showMessage(
+        'Please enter a clear story title with at least 5 characters.',
+      );
       return;
     }
 
@@ -2377,7 +2603,7 @@ class _SubmitCommunityStoryScreenState
         heritagePlaceId: place.id,
         heritagePlaceName: place.name,
         title: title,
-        story: story,
+        story: StorySourceCodec.compose(story, reference),
         imageUrls: imageUrls,
         videoUrls: videoUrls,
       );
@@ -2386,19 +2612,14 @@ class _SubmitCommunityStoryScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
-            'Heritage story submitted for administrator review.',
-          ),
+          content: Text('Heritage story submitted for administrator review.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
 
       Navigator.pop(context, true);
     } catch (e) {
-      await _mediaService.deleteMediaUrls([
-        ...imageUrls,
-        ...videoUrls,
-      ]);
+      await _mediaService.deleteMediaUrls([...imageUrls, ...videoUrls]);
 
       if (!mounted) return;
 
@@ -2424,17 +2645,19 @@ class _SubmitCommunityStoryScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Submit Heritage Story')),
+      appBar: AppBar(
+        title: const HeritagePageTitle(
+          text: 'Submit Heritage Story',
+          icon: Icons.history_edu_rounded,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(18),
         children: [
@@ -2455,10 +2678,7 @@ class _SubmitCommunityStoryScreenState
                 .map(
                   (place) => DropdownMenuItem<String>(
                     value: place.id,
-                    child: Text(
-                      place.name,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: Text(place.name, overflow: TextOverflow.ellipsis),
                   ),
                 )
                 .toList(),
@@ -2485,13 +2705,50 @@ class _SubmitCommunityStoryScreenState
             minLines: 8,
             maxLines: 14,
             textCapitalization: TextCapitalization.sentences,
+            decoration:
+                inputDecoration(
+                  label: 'Heritage Story',
+                  icon: Icons.history_edu_rounded,
+                ).copyWith(
+                  alignLabelWithHint: true,
+                  hintText:
+                      'Write a meaningful story or cultural memory that is clearly related to the selected heritage site. Explain what happened, what people can learn, or why the place matters.',
+                ),
+          ),
+          const SizedBox(height: 18),
+          const SectionTitle(
+            title: 'Story References',
+            subtitle:
+                'Cite where the story came from. For an oral history, name the interviewee and give enough details to verify it.',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: sourceTitleController,
+            enabled: !submitting,
             decoration: inputDecoration(
-              label: 'Heritage Story',
-              icon: Icons.history_edu_rounded,
-            ).copyWith(
-              alignLabelWithHint: true,
-              hintText:
-                  'Write a meaningful story or cultural memory that is clearly related to the selected heritage site. Explain what happened, what people can learn, or why the place matters.',
+              label: 'Source / Interviewee Name',
+              icon: Icons.menu_book_rounded,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: sourceUrlController,
+            enabled: !submitting,
+            keyboardType: TextInputType.url,
+            decoration: inputDecoration(
+              label: 'Source URL (if published online)',
+              icon: Icons.link_rounded,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: sourceNotesController,
+            enabled: !submitting,
+            minLines: 2,
+            maxLines: 4,
+            decoration: inputDecoration(
+              label: 'Source Details / Oral Interview Date',
+              icon: Icons.notes_rounded,
             ),
           ),
           const SizedBox(height: 18),
@@ -2550,7 +2807,7 @@ class _SubmitCommunityStoryScreenState
                         top: 4,
                         right: 4,
                         child: Material(
-                          color: Colors.black54,
+                          color: AppColors.textMuted,
                           shape: const CircleBorder(),
                           child: InkWell(
                             customBorder: const CircleBorder(),
@@ -2599,9 +2856,7 @@ class _SubmitCommunityStoryScreenState
                     onPressed: submitting
                         ? null
                         : () {
-                            setState(
-                              () => selectedVideos.removeAt(index),
-                            );
+                            setState(() => selectedVideos.removeAt(index));
                           },
                     icon: const Icon(Icons.close_rounded),
                   ),
@@ -2653,15 +2908,10 @@ class _SubmitCommunityStoryScreenState
   }
 }
 
-
-
 class AdminShell extends StatefulWidget {
   final UserProfile profile;
 
-  const AdminShell({
-    super.key,
-    required this.profile,
-  });
+  const AdminShell({super.key, required this.profile});
 
   @override
   State<AdminShell> createState() => _AdminShellState();
@@ -2681,37 +2931,53 @@ class _AdminShellState extends State<AdminShell> {
     ];
 
     return Scaffold(
-      body: IndexedStack(
-        index: currentIndex,
-        children: screens,
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: currentIndex,
-        onDestinationSelected: (index) {
-          setState(() => currentIndex = index);
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.dashboard_rounded),
-            label: 'Summary',
+      extendBody: false,
+      body: IndexedStack(index: currentIndex, children: screens),
+      bottomNavigationBar: SafeArea(
+        minimum: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(26),
+            boxShadow: [
+              BoxShadow(
+                color: AppColors.deepBrown.withValues(alpha: 0.12),
+                blurRadius: 28,
+                offset: const Offset(0, 12),
+              ),
+            ],
           ),
-          NavigationDestination(
-            icon: Icon(Icons.rate_review_rounded),
-            label: 'Review',
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(26),
+            child: NavigationBar(
+              selectedIndex: currentIndex,
+              onDestinationSelected: (index) {
+                setState(() => currentIndex = index);
+              },
+              destinations: const [
+                NavigationDestination(
+                  icon: Icon(Icons.dashboard_rounded),
+                  label: 'Summary',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.rate_review_rounded),
+                  label: 'Review',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.location_city_rounded),
+                  label: 'Sites',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.hub_rounded),
+                  label: 'AI Base',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.settings_rounded),
+                  label: 'Settings',
+                ),
+              ],
+            ),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.location_city_rounded),
-            label: 'Sites',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.hub_rounded),
-            label: 'AI Base',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_rounded),
-            label: 'Settings',
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -2720,14 +2986,10 @@ class _AdminShellState extends State<AdminShell> {
 class AdminDashboardScreen extends StatefulWidget {
   final UserProfile profile;
 
-  const AdminDashboardScreen({
-    super.key,
-    required this.profile,
-  });
+  const AdminDashboardScreen({super.key, required this.profile});
 
   @override
-  State<AdminDashboardScreen> createState() =>
-      _AdminDashboardScreenState();
+  State<AdminDashboardScreen> createState() => _AdminDashboardScreenState();
 }
 
 class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
@@ -2756,9 +3018,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     final changed = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) => AdminReviewSubmissionScreen(
-          submission: submission,
-        ),
+        builder: (_) => AdminReviewSubmissionScreen(submission: submission),
       ),
     );
 
@@ -2767,9 +3027,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
     }
   }
 
-  List<CommunitySubmission> _filtered(
-    List<CommunitySubmission> submissions,
-  ) {
+  List<CommunitySubmission> _filtered(List<CommunitySubmission> submissions) {
     if (selectedFilter == 'all') return submissions;
 
     return submissions
@@ -2777,10 +3035,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
         .toList();
   }
 
-  int _countStatus(
-    List<CommunitySubmission> submissions,
-    String status,
-  ) {
+  int _countStatus(List<CommunitySubmission> submissions, String status) {
     return submissions
         .where((submission) => submission.status == status)
         .length;
@@ -2802,7 +3057,10 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Review Community Contributions'),
+        title: const HeritagePageTitle(
+          text: 'Review Contributions',
+          icon: Icons.fact_check_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -2840,7 +3098,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   const SizedBox(height: 12),
                   Text(
                     snapshot.error.toString(),
-                    style: const TextStyle(color: Colors.black54),
+                    style: const TextStyle(color: AppColors.textMuted),
                   ),
                 ],
               );
@@ -2867,7 +3125,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
               padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
               children: [
                 const SectionTitle(
-                  title: 'Review Community Contributions',
+                  title: 'Review Contributions',
                   subtitle:
                       'Read submitted heritage stories, review attached media, and approve or reject each contribution.',
                 ),
@@ -2926,7 +3184,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ChoiceChip(
                         label: const Text('Approved'),
                         selected:
-                            selectedFilter == CommunitySubmissionStatus.approved,
+                            selectedFilter ==
+                            CommunitySubmissionStatus.approved,
                         onSelected: (_) {
                           setState(
                             () => selectedFilter =
@@ -2938,7 +3197,8 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ChoiceChip(
                         label: const Text('Rejected'),
                         selected:
-                            selectedFilter == CommunitySubmissionStatus.rejected,
+                            selectedFilter ==
+                            CommunitySubmissionStatus.rejected,
                         onSelected: (_) {
                           setState(
                             () => selectedFilter =
@@ -2987,7 +3247,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                           style: const TextStyle(
                                             fontSize: 17,
                                             fontWeight: FontWeight.w900,
-                                            color: AppColors.deepBrown,
+                                            color: AppColors.textPrimary,
                                           ),
                                         ),
                                         const SizedBox(height: 4),
@@ -2995,7 +3255,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                           submission.heritagePlaceName,
                                           style: const TextStyle(
                                             fontWeight: FontWeight.w700,
-                                            color: Colors.black54,
+                                            color: AppColors.textMuted,
                                           ),
                                         ),
                                       ],
@@ -3003,7 +3263,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                   ),
                                   const Icon(
                                     Icons.chevron_right_rounded,
-                                    color: Colors.black45,
+                                    color: AppColors.textMuted,
                                   ),
                                 ],
                               ),
@@ -3013,7 +3273,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                   const Icon(
                                     Icons.schedule_rounded,
                                     size: 15,
-                                    color: Colors.black45,
+                                    color: AppColors.textMuted,
                                   ),
                                   const SizedBox(width: 5),
                                   Text(
@@ -3022,7 +3282,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                     ),
                                     style: const TextStyle(
                                       fontSize: 12,
-                                      color: Colors.black54,
+                                      color: AppColors.textMuted,
                                       fontWeight: FontWeight.w700,
                                     ),
                                   ),
@@ -3039,12 +3299,12 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                 Text(
                                   submission.contributorEmail,
                                   style: const TextStyle(
-                                    color: Colors.black54,
+                                    color: AppColors.textMuted,
                                   ),
                                 ),
                               const SizedBox(height: 10),
                               Text(
-                                submission.story,
+                                StorySourceCodec.contentOnly(submission.story),
                                 maxLines: 4,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(height: 1.45),
@@ -3093,8 +3353,7 @@ class AdminSystemSettingsScreen extends StatefulWidget {
       _AdminSystemSettingsScreenState();
 }
 
-class _AdminSystemSettingsScreenState
-    extends State<AdminSystemSettingsScreen> {
+class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
   final SystemSettingsService _settingsService = SystemSettingsService();
 
   late Future<HeritageBotSystemSettings> _settingsFuture;
@@ -3220,7 +3479,10 @@ class _AdminSystemSettingsScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('System Settings'),
+        title: const HeritagePageTitle(
+          text: 'System Settings',
+          icon: Icons.settings_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -3250,7 +3512,7 @@ class _AdminSystemSettingsScreenState
                 if (snapshot.error != null)
                   Text(
                     snapshot.error.toString(),
-                    style: const TextStyle(color: Colors.black54),
+                    style: const TextStyle(color: AppColors.textMuted),
                   ),
               ],
             );
@@ -3280,7 +3542,7 @@ class _AdminSystemSettingsScreenState
                         'Manage Users',
                         style: TextStyle(
                           fontWeight: FontWeight.w900,
-                          color: AppColors.deepBrown,
+                          color: AppColors.textPrimary,
                         ),
                       ),
                       subtitle: const Text(
@@ -3306,7 +3568,7 @@ class _AdminSystemSettingsScreenState
                         'Monitor AI Narratives',
                         style: TextStyle(
                           fontWeight: FontWeight.w900,
-                          color: AppColors.deepBrown,
+                          color: AppColors.textPrimary,
                         ),
                       ),
                       subtitle: const Text(
@@ -3317,8 +3579,7 @@ class _AdminSystemSettingsScreenState
                         Navigator.push(
                           context,
                           MaterialPageRoute(
-                            builder: (_) =>
-                                const AdminNarrativeMonitorScreen(),
+                            builder: (_) => const AdminNarrativeMonitorScreen(),
                           ),
                         );
                       },
@@ -3335,10 +3596,7 @@ class _AdminSystemSettingsScreenState
                     children: [
                       const Row(
                         children: [
-                          Icon(
-                            Icons.language_rounded,
-                            color: AppColors.brown,
-                          ),
+                          Icon(Icons.language_rounded, color: AppColors.brown),
                           SizedBox(width: 10),
                           Expanded(
                             child: Text(
@@ -3346,7 +3604,7 @@ class _AdminSystemSettingsScreenState
                               style: TextStyle(
                                 fontSize: 18,
                                 fontWeight: FontWeight.w900,
-                                color: AppColors.deepBrown,
+                                color: AppColors.textPrimary,
                               ),
                             ),
                           ),
@@ -3355,7 +3613,10 @@ class _AdminSystemSettingsScreenState
                       const SizedBox(height: 6),
                       const Text(
                         'Choose which languages are available to Tourist and Community Contributor accounts. English remains enabled as the system fallback.',
-                        style: TextStyle(color: Colors.black54, height: 1.4),
+                        style: TextStyle(
+                          color: AppColors.textMuted,
+                          height: 1.4,
+                        ),
                       ),
                       const SizedBox(height: 10),
                       ...supportedLanguages.map(
@@ -3365,9 +3626,7 @@ class _AdminSystemSettingsScreenState
                           controlAffinity: ListTileControlAffinity.leading,
                           title: Text(
                             language.name,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w800,
-                            ),
+                            style: const TextStyle(fontWeight: FontWeight.w800),
                           ),
                           subtitle: language.code == 'en'
                               ? const Text('Required fallback language')
@@ -3405,7 +3664,7 @@ class _AdminSystemSettingsScreenState
                     'Notification Settings',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                   subtitle: const Text(
@@ -3442,10 +3701,7 @@ class _AdminSystemSettingsScreenState
                     children: [
                       const Row(
                         children: [
-                          Icon(
-                            Icons.backup_rounded,
-                            color: AppColors.brown,
-                          ),
+                          Icon(Icons.backup_rounded, color: AppColors.brown),
                           SizedBox(width: 10),
                           Expanded(
                             child: Text(
@@ -3453,7 +3709,7 @@ class _AdminSystemSettingsScreenState
                               style: TextStyle(
                                 fontSize: 18,
                                 fontWeight: FontWeight.w900,
-                                color: AppColors.deepBrown,
+                                color: AppColors.textPrimary,
                               ),
                             ),
                           ),
@@ -3468,12 +3724,12 @@ class _AdminSystemSettingsScreenState
                         const SizedBox(height: 4),
                         Text(
                           settings.lastBackupFileName,
-                          style: const TextStyle(color: Colors.black54),
+                          style: const TextStyle(color: AppColors.textMuted),
                         ),
                         const SizedBox(height: 3),
                         Text(
                           '${settings.lastBackupRecordCount} records included',
-                          style: const TextStyle(color: Colors.black54),
+                          style: const TextStyle(color: AppColors.textMuted),
                         ),
                       ],
                       if (_latestBackupPath != null) ...[
@@ -3481,7 +3737,7 @@ class _AdminSystemSettingsScreenState
                         SelectableText(
                           'Saved on this device:\n$_latestBackupPath',
                           style: const TextStyle(
-                            color: Colors.black54,
+                            color: AppColors.textMuted,
                             fontSize: 12.5,
                           ),
                         ),
@@ -3506,13 +3762,22 @@ class _AdminSystemSettingsScreenState
                       const Text(
                         'The JSON backup includes Firestore users, bookmarks, journal entries, heritage sites, community submissions, historical knowledge, AI narratives, and system settings.',
                         style: TextStyle(
-                          color: Colors.black54,
+                          color: AppColors.textMuted,
                           height: 1.4,
                           fontSize: 12.5,
                         ),
                       ),
                     ],
                   ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () async => AuthService().logout(),
+                  icon: const Icon(Icons.logout_rounded),
+                  label: const Text('Logout'),
                 ),
               ),
             ],
@@ -3523,7 +3788,6 @@ class _AdminSystemSettingsScreenState
   }
 }
 
-
 class AdminKnowledgeBaseScreen extends StatefulWidget {
   const AdminKnowledgeBaseScreen({super.key});
 
@@ -3532,8 +3796,7 @@ class AdminKnowledgeBaseScreen extends StatefulWidget {
       _AdminKnowledgeBaseScreenState();
 }
 
-class _AdminKnowledgeBaseScreenState
-    extends State<AdminKnowledgeBaseScreen> {
+class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
   late final KnowledgeBaseService _knowledgeBase;
 
   late Future<List<HistoricalContent>> _contentFuture;
@@ -3543,9 +3806,7 @@ class _AdminKnowledgeBaseScreenState
   @override
   void initState() {
     super.initState();
-    _knowledgeBase = KnowledgeBaseService(
-      geminiApiKey: geminiApiKey,
-    );
+    _knowledgeBase = KnowledgeBaseService(geminiApiKey: geminiApiKey);
     _reload();
   }
 
@@ -3564,10 +3825,7 @@ class _AdminKnowledgeBaseScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
@@ -3586,8 +3844,7 @@ class _AdminKnowledgeBaseScreenState
         sites = List<HeritagePlace>.of(heritagePlaces);
       }
 
-      final created =
-          await _knowledgeBase.initializeSiteFacts(sites);
+      final created = await _knowledgeBase.initializeSiteFacts(sites);
 
       _message(
         created == 0
@@ -3597,9 +3854,7 @@ class _AdminKnowledgeBaseScreenState
 
       await _refresh();
     } catch (e) {
-      _message(
-        'Knowledge base initialization failed: ${e.toString()}',
-      );
+      _message('Knowledge base initialization failed: ${e.toString()}');
     } finally {
       if (mounted) {
         setState(() {
@@ -3607,6 +3862,33 @@ class _AdminKnowledgeBaseScreenState
           workMessage = '';
         });
       }
+    }
+  }
+
+  Future<void> _registerCitedReferences() async {
+    if (working) return;
+    setState(() {
+      working = true;
+      workMessage = 'Registering cited historical references and embeddings...';
+    });
+    try {
+      var sites = await HeritageSiteService().getAllSites();
+      if (sites.isEmpty) sites = List<HeritagePlace>.of(heritagePlaces);
+      final count = await _knowledgeBase.registerCitedHeritageReferences(sites);
+      _message(
+        count == 0
+            ? 'Existing cited source records are already registered. Check their URLs and approval status.'
+            : '$count reference-backed historical records saved. Generate a new tourist narrative to view citations.',
+      );
+      await _refresh();
+    } catch (error) {
+      _message('Could not register references: $error');
+    } finally {
+      if (mounted)
+        setState(() {
+          working = false;
+          workMessage = '';
+        });
     }
   }
 
@@ -3619,11 +3901,12 @@ class _AdminKnowledgeBaseScreenState
     });
 
     try {
-      final approved =
-          await CommunitySubmissionService().getApprovedSubmissions();
+      final approved = await CommunitySubmissionService()
+          .getApprovedSubmissions();
 
-      final synced = await _knowledgeBase
-          .syncApprovedCommunityStories(approved);
+      final synced = await _knowledgeBase.syncApprovedCommunityStories(
+        approved,
+      );
 
       if (mounted) {
         setState(() {
@@ -3631,8 +3914,7 @@ class _AdminKnowledgeBaseScreenState
         });
       }
 
-      final rebuilt =
-          await _knowledgeBase.rebuildAllEmbeddings();
+      final rebuilt = await _knowledgeBase.rebuildAllEmbeddings();
 
       _message(
         'Knowledge base updated: $synced approved community stories synced and $rebuilt vector embeddings rebuilt.',
@@ -3640,9 +3922,7 @@ class _AdminKnowledgeBaseScreenState
 
       await _refresh();
     } catch (e) {
-      _message(
-        'Knowledge base update failed: ${e.toString()}',
-      );
+      _message('Knowledge base update failed: ${e.toString()}');
     } finally {
       if (mounted) {
         setState(() {
@@ -3653,9 +3933,7 @@ class _AdminKnowledgeBaseScreenState
     }
   }
 
-  Future<void> _openEditor({
-    HistoricalContent? item,
-  }) async {
+  Future<void> _openEditor({HistoricalContent? item}) async {
     var sites = await HeritageSiteService().getAllSites();
 
     if (sites.isEmpty) {
@@ -3667,10 +3945,7 @@ class _AdminKnowledgeBaseScreenState
     final changed = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) => HistoricalContentEditorScreen(
-          sites: sites,
-          item: item,
-        ),
+        builder: (_) => HistoricalContentEditorScreen(sites: sites, item: item),
       ),
     );
 
@@ -3680,22 +3955,19 @@ class _AdminKnowledgeBaseScreenState
   }
 
   Future<void> _delete(HistoricalContent item) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed =
+        await showDialog<bool>(
           context: context,
           builder: (dialogContext) => AlertDialog(
             title: const Text('Delete Historical Data?'),
-            content: Text(
-              'Delete "${item.title}" from the AI knowledge base?',
-            ),
+            content: Text('Delete "${item.title}" from the AI knowledge base?'),
             actions: [
               TextButton(
-                onPressed: () =>
-                    Navigator.pop(dialogContext, false),
+                onPressed: () => Navigator.pop(dialogContext, false),
                 child: const Text('Cancel'),
               ),
               FilledButton(
-                onPressed: () =>
-                    Navigator.pop(dialogContext, true),
+                onPressed: () => Navigator.pop(dialogContext, true),
                 child: const Text('Delete'),
               ),
             ],
@@ -3723,30 +3995,28 @@ class _AdminKnowledgeBaseScreenState
       width: 145,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: AppColors.card,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: AppColors.gold.withOpacity(0.25),
-        ),
+        border: Border.all(color: AppColors.line),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(icon, color: AppColors.brown),
+          Icon(icon, color: AppColors.gold),
           const SizedBox(height: 8),
           Text(
             '$value',
             style: const TextStyle(
               fontSize: 23,
               fontWeight: FontWeight.w900,
-              color: AppColors.deepBrown,
+              color: AppColors.textPrimary,
             ),
           ),
           Text(
             label,
             style: const TextStyle(
               fontWeight: FontWeight.w800,
-              color: Colors.black54,
+              color: AppColors.textMuted,
             ),
           ),
         ],
@@ -3758,7 +4028,10 @@ class _AdminKnowledgeBaseScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('AI Knowledge Base'),
+        title: const HeritagePageTitle(
+          text: 'AI Knowledge Base',
+          icon: Icons.hub_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -3775,11 +4048,8 @@ class _AdminKnowledgeBaseScreenState
       body: FutureBuilder<List<HistoricalContent>>(
         future: _contentFuture,
         builder: (context, snapshot) {
-          if (snapshot.connectionState ==
-              ConnectionState.waiting) {
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
           }
 
           if (snapshot.hasError) {
@@ -3802,12 +4072,7 @@ class _AdminKnowledgeBaseScreenState
           final status = _knowledgeBase.statusFrom(contents);
 
           return ListView(
-            padding: const EdgeInsets.fromLTRB(
-              18,
-              18,
-              18,
-              100,
-            ),
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 100),
             children: [
               const SectionTitle(
                 title: 'Historical Knowledge Base',
@@ -3846,26 +4111,38 @@ class _AdminKnowledgeBaseScreenState
                 InfoCard(
                   icon: Icons.sync_rounded,
                   title: 'Updating Knowledge Base',
-                  body: workMessage.isEmpty
-                      ? 'Please wait...'
-                      : workMessage,
+                  body: workMessage.isEmpty ? 'Please wait...' : workMessage,
                 ),
               if (working) const SizedBox(height: 12),
               ElevatedButton.icon(
-                onPressed:
-                    working ? null : _initializeSiteFacts,
+                onPressed: working ? null : _initializeSiteFacts,
                 icon: const Icon(Icons.auto_awesome_rounded),
-                label:
-                    const Text('Initialize Current Site Facts'),
+                label: const Text('Initialize Current Site Facts'),
                 style: mainButtonStyle(),
               ),
               const SizedBox(height: 8),
               OutlinedButton.icon(
-                onPressed:
-                    working ? null : _updateKnowledgeBase,
+                onPressed: working ? null : _registerCitedReferences,
+                icon: const Icon(Icons.verified_rounded),
+                label: const Text('Register Cited Historical References'),
+              ),
+              const SizedBox(height: 8),
+              const InfoCard(
+                icon: Icons.info_outline_rounded,
+                title: 'References for AI Narratives',
+                body:
+                    'Admin must review and approve source documents. '
+                    'Registering the reference pack creates separate, linked '
+                    'historical records for Casa Gorordo, Fort San Pedro, '
+                    'and Cebu Heritage Monument. Existing uncited site facts '
+                    'will not be treated as verified RAG evidence. UCLM is a '
+                    'geolocation test location, not an official heritage site.',
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: working ? null : _updateKnowledgeBase,
                 icon: const Icon(Icons.sync_rounded),
-                label:
-                    const Text('Update Knowledge Base'),
+                label: const Text('Update Knowledge Base'),
               ),
               const SizedBox(height: 8),
               InfoCard(
@@ -3888,13 +4165,11 @@ class _AdminKnowledgeBaseScreenState
               else
                 ...contents.map(
                   (item) => Card(
-                    margin:
-                        const EdgeInsets.only(bottom: 12),
+                    margin: const EdgeInsets.only(bottom: 12),
                     child: Padding(
                       padding: const EdgeInsets.all(15),
                       child: Column(
-                        crossAxisAlignment:
-                            CrossAxisAlignment.start,
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(
                             children: [
@@ -3903,18 +4178,15 @@ class _AdminKnowledgeBaseScreenState
                                   item.title,
                                   style: const TextStyle(
                                     fontSize: 16,
-                                    fontWeight:
-                                        FontWeight.w900,
-                                    color:
-                                        AppColors.deepBrown,
+                                    fontWeight: FontWeight.w900,
+                                    color: AppColors.textPrimary,
                                   ),
                                 ),
                               ),
                               Icon(
                                 item.hasEmbedding
                                     ? Icons.hub_rounded
-                                    : Icons
-                                        .warning_amber_rounded,
+                                    : Icons.warning_amber_rounded,
                                 color: item.hasEmbedding
                                     ? AppColors.brown
                                     : Colors.orange,
@@ -3926,7 +4198,7 @@ class _AdminKnowledgeBaseScreenState
                             item.siteName,
                             style: const TextStyle(
                               fontWeight: FontWeight.w800,
-                              color: Colors.black54,
+                              color: AppColors.textMuted,
                             ),
                           ),
                           const SizedBox(height: 8),
@@ -3934,16 +4206,15 @@ class _AdminKnowledgeBaseScreenState
                             item.content,
                             maxLines: 4,
                             overflow: TextOverflow.ellipsis,
-                            style:
-                                const TextStyle(height: 1.4),
+                            style: const TextStyle(height: 1.4),
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            'Source: ${item.sourceTitle}',
+                            'Source: ${item.sourceTitle}\n${item.sourceUrl.isEmpty ? 'No external source URL' : item.sourceUrl}',
                             style: const TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w700,
-                              color: Colors.black54,
+                              color: AppColors.textMuted,
                             ),
                           ),
                           const SizedBox(height: 4),
@@ -3953,34 +4224,24 @@ class _AdminKnowledgeBaseScreenState
                             '${item.hasEmbedding ? '${item.embedding.length}-dimension vector' : 'No vector'}',
                             style: const TextStyle(
                               fontSize: 12,
-                              color: Colors.black54,
+                              color: AppColors.textMuted,
                             ),
                           ),
                           const SizedBox(height: 8),
                           Row(
-                            mainAxisAlignment:
-                                MainAxisAlignment.end,
+                            mainAxisAlignment: MainAxisAlignment.end,
                             children: [
                               TextButton.icon(
                                 onPressed: working
                                     ? null
-                                    : () => _openEditor(
-                                          item: item,
-                                        ),
-                                icon: const Icon(
-                                  Icons.edit_rounded,
-                                ),
+                                    : () => _openEditor(item: item),
+                                icon: const Icon(Icons.edit_rounded),
                                 label: const Text('Edit'),
                               ),
                               TextButton.icon(
-                                onPressed: working
-                                    ? null
-                                    : () => _delete(item),
-                                icon: const Icon(
-                                  Icons.delete_outline_rounded,
-                                ),
-                                label:
-                                    const Text('Delete'),
+                                onPressed: working ? null : () => _delete(item),
+                                icon: const Icon(Icons.delete_outline_rounded),
+                                label: const Text('Delete'),
                               ),
                             ],
                           ),
@@ -4033,27 +4294,20 @@ class _HistoricalContentEditorScreenState
   void initState() {
     super.initState();
 
-    _knowledgeBase = KnowledgeBaseService(
-      geminiApiKey: geminiApiKey,
-    );
+    _knowledgeBase = KnowledgeBaseService(geminiApiKey: geminiApiKey);
 
     final item = widget.item;
-    selectedSiteId = item?.siteId ??
-        (widget.sites.isNotEmpty
-            ? widget.sites.first.id
-            : '');
+    selectedSiteId =
+        item?.siteId ?? (widget.sites.isNotEmpty ? widget.sites.first.id : '');
     languageCode = item?.languageCode ?? 'en';
     isApproved = item?.isApproved ?? true;
 
-    titleController =
-        TextEditingController(text: item?.title ?? '');
-    contentController =
-        TextEditingController(text: item?.content ?? '');
+    titleController = TextEditingController(text: item?.title ?? '');
+    contentController = TextEditingController(text: item?.content ?? '');
     sourceTitleController = TextEditingController(
       text: item?.sourceTitle ?? '',
     );
-    sourceUrlController =
-        TextEditingController(text: item?.sourceUrl ?? '');
+    sourceUrlController = TextEditingController(text: item?.sourceUrl ?? '');
     categoryController = TextEditingController(
       text: item?.category ?? 'historical_record',
     );
@@ -4075,10 +4329,7 @@ class _HistoricalContentEditorScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
@@ -4090,9 +4341,7 @@ class _HistoricalContentEditorScreenState
       return;
     }
 
-    final site = widget.sites.firstWhere(
-      (item) => item.id == selectedSiteId,
-    );
+    final site = widget.sites.firstWhere((item) => item.id == selectedSiteId);
 
     setState(() => saving = true);
 
@@ -4106,10 +4355,8 @@ class _HistoricalContentEditorScreenState
             siteName: site.name,
             title: titleController.text.trim(),
             content: contentController.text.trim(),
-            sourceTitle:
-                sourceTitleController.text.trim(),
-            sourceUrl:
-                sourceUrlController.text.trim(),
+            sourceTitle: sourceTitleController.text.trim(),
+            sourceUrl: sourceUrlController.text.trim(),
             category: categoryController.text.trim(),
             languageCode: languageCode,
             isApproved: isApproved,
@@ -4151,15 +4398,13 @@ class _HistoricalContentEditorScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          editing
-              ? 'Edit Historical Data'
-              : 'Add Historical Data',
+        title: HeritagePageTitle(
+          text: editing ? 'Edit Historical Data' : 'Add Historical Data',
+          icon: Icons.library_books_rounded,
         ),
       ),
       body: ListView(
-        padding:
-            const EdgeInsets.fromLTRB(18, 18, 18, 40),
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
         children: [
           const SectionTitle(
             title: 'Verified Historical Content',
@@ -4175,19 +4420,15 @@ class _HistoricalContentEditorScreenState
             ),
             items: widget.sites
                 .map(
-                  (site) => DropdownMenuItem(
-                    value: site.id,
-                    child: Text(site.name),
-                  ),
+                  (site) =>
+                      DropdownMenuItem(value: site.id, child: Text(site.name)),
                 )
                 .toList(),
             onChanged: saving
                 ? null
                 : (value) {
                     if (value != null) {
-                      setState(
-                        () => selectedSiteId = value,
-                      );
+                      setState(() => selectedSiteId = value);
                     }
                   },
           ),
@@ -4228,9 +4469,7 @@ class _HistoricalContentEditorScreenState
             decoration: inputDecoration(
               label: 'Source URL',
               icon: Icons.link_rounded,
-            ).copyWith(
-              hintText: 'Optional URL',
-            ),
+            ).copyWith(hintText: 'Required HTTPS URL for approved records'),
           ),
           const SizedBox(height: 14),
           TextField(
@@ -4249,14 +4488,8 @@ class _HistoricalContentEditorScreenState
               icon: Icons.language_rounded,
             ),
             items: const [
-              DropdownMenuItem(
-                value: 'en',
-                child: Text('English'),
-              ),
-              DropdownMenuItem(
-                value: 'fil',
-                child: Text('Filipino'),
-              ),
+              DropdownMenuItem(value: 'en', child: Text('English')),
+              DropdownMenuItem(value: 'fil', child: Text('Filipino')),
             ],
             onChanged: saving
                 ? null
@@ -4271,9 +4504,7 @@ class _HistoricalContentEditorScreenState
             contentPadding: EdgeInsets.zero,
             title: const Text(
               'Approved for RAG Retrieval',
-              style: TextStyle(
-                fontWeight: FontWeight.w900,
-              ),
+              style: TextStyle(fontWeight: FontWeight.w900),
             ),
             subtitle: const Text(
               'Only approved historical records can be retrieved as grounding context.',
@@ -4299,9 +4530,7 @@ class _HistoricalContentEditorScreenState
                   )
                 : const Icon(Icons.hub_rounded),
             label: Text(
-              saving
-                  ? 'Generating Embedding...'
-                  : 'Save & Generate Embedding',
+              saving ? 'Generating Embedding...' : 'Save & Generate Embedding',
             ),
             style: mainButtonStyle(),
           ),
@@ -4321,8 +4550,7 @@ class AdminNarrativeMonitorScreen extends StatefulWidget {
 
 class _AdminNarrativeMonitorScreenState
     extends State<AdminNarrativeMonitorScreen> {
-  final AiNarrativeService _service =
-      AiNarrativeService();
+  final AiNarrativeService _service = AiNarrativeService();
 
   late Future<List<AiNarrativeRecord>> _future;
   String filter = 'all';
@@ -4346,8 +4574,7 @@ class _AdminNarrativeMonitorScreenState
     final changed = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            AdminNarrativeReviewScreen(record: record),
+        builder: (_) => AdminNarrativeReviewScreen(record: record),
       ),
     );
 
@@ -4360,7 +4587,10 @@ class _AdminNarrativeMonitorScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Monitor AI Narratives'),
+        title: const HeritagePageTitle(
+          text: 'Monitor AI Narratives',
+          icon: Icons.monitor_heart_rounded,
+        ),
         actions: [
           IconButton(
             onPressed: _refresh,
@@ -4371,11 +4601,8 @@ class _AdminNarrativeMonitorScreenState
       body: FutureBuilder<List<AiNarrativeRecord>>(
         future: _future,
         builder: (context, snapshot) {
-          if (snapshot.connectionState ==
-              ConnectionState.waiting) {
-            return const Center(
-              child: CircularProgressIndicator(),
-            );
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const Center(child: CircularProgressIndicator());
           }
 
           if (snapshot.hasError) {
@@ -4385,8 +4612,7 @@ class _AdminNarrativeMonitorScreenState
                 const InfoCard(
                   icon: Icons.cloud_off_rounded,
                   title: 'Could Not Load AI Narratives',
-                  body:
-                      'Publish the Step 17 Firestore rules, then refresh.',
+                  body: 'Publish the Step 17 Firestore rules, then refresh.',
                 ),
                 const SizedBox(height: 10),
                 Text(snapshot.error.toString()),
@@ -4397,15 +4623,10 @@ class _AdminNarrativeMonitorScreenState
           final records = snapshot.data ?? const [];
           final shown = filter == 'all'
               ? records
-              : records
-                    .where(
-                      (item) => item.reviewStatus == filter,
-                    )
-                    .toList();
+              : records.where((item) => item.reviewStatus == filter).toList();
 
           return ListView(
-            padding:
-                const EdgeInsets.fromLTRB(18, 18, 18, 40),
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
             children: [
               const SectionTitle(
                 title: 'AI Narrative Verification',
@@ -4426,44 +4647,31 @@ class _AdminNarrativeMonitorScreenState
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
-                      label:
-                          const Text('Pending Review'),
-                      selected: filter ==
-                          AiNarrativeReviewStatus
-                              .pendingReview,
+                      label: const Text('Pending Review'),
+                      selected: filter == AiNarrativeReviewStatus.pendingReview,
                       onSelected: (_) {
                         setState(
-                          () => filter =
-                              AiNarrativeReviewStatus
-                                  .pendingReview,
+                          () => filter = AiNarrativeReviewStatus.pendingReview,
                         );
                       },
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
                       label: const Text('Verified'),
-                      selected: filter ==
-                          AiNarrativeReviewStatus.verified,
+                      selected: filter == AiNarrativeReviewStatus.verified,
                       onSelected: (_) {
                         setState(
-                          () => filter =
-                              AiNarrativeReviewStatus
-                                  .verified,
+                          () => filter = AiNarrativeReviewStatus.verified,
                         );
                       },
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
-                      label:
-                          const Text('Needs Review'),
-                      selected: filter ==
-                          AiNarrativeReviewStatus
-                              .needsReview,
+                      label: const Text('Needs Review'),
+                      selected: filter == AiNarrativeReviewStatus.needsReview,
                       onSelected: (_) {
                         setState(
-                          () => filter =
-                              AiNarrativeReviewStatus
-                                  .needsReview,
+                          () => filter = AiNarrativeReviewStatus.needsReview,
                         );
                       },
                     ),
@@ -4481,32 +4689,26 @@ class _AdminNarrativeMonitorScreenState
               else
                 ...shown.map(
                   (record) => Card(
-                    margin:
-                        const EdgeInsets.only(bottom: 12),
+                    margin: const EdgeInsets.only(bottom: 12),
                     child: ListTile(
-                      contentPadding:
-                          const EdgeInsets.symmetric(
+                      contentPadding: const EdgeInsets.symmetric(
                         horizontal: 16,
                         vertical: 10,
                       ),
                       leading: Icon(
-                        record.reviewStatus ==
-                                AiNarrativeReviewStatus
-                                    .verified
+                        record.reviewStatus == AiNarrativeReviewStatus.verified
                             ? Icons.verified_rounded
                             : record.reviewStatus ==
-                                  AiNarrativeReviewStatus
-                                      .needsReview
+                                  AiNarrativeReviewStatus.needsReview
                             ? Icons.warning_amber_rounded
-                            : Icons
-                                  .pending_actions_rounded,
+                            : Icons.pending_actions_rounded,
                         color: AppColors.brown,
                       ),
                       title: Text(
                         record.siteName,
                         style: const TextStyle(
                           fontWeight: FontWeight.w900,
-                          color: AppColors.deepBrown,
+                          color: AppColors.textPrimary,
                         ),
                       ),
                       subtitle: Text(
@@ -4517,9 +4719,7 @@ class _AdminNarrativeMonitorScreenState
                         overflow: TextOverflow.ellipsis,
                       ),
                       isThreeLine: true,
-                      trailing: const Icon(
-                        Icons.chevron_right_rounded,
-                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded),
                       onTap: () => _open(record),
                     ),
                   ),
@@ -4535,10 +4735,7 @@ class _AdminNarrativeMonitorScreenState
 class AdminNarrativeReviewScreen extends StatefulWidget {
   final AiNarrativeRecord record;
 
-  const AdminNarrativeReviewScreen({
-    super.key,
-    required this.record,
-  });
+  const AdminNarrativeReviewScreen({super.key, required this.record});
 
   @override
   State<AdminNarrativeReviewScreen> createState() =>
@@ -4547,15 +4744,12 @@ class AdminNarrativeReviewScreen extends StatefulWidget {
 
 class _AdminNarrativeReviewScreenState
     extends State<AdminNarrativeReviewScreen> {
-  final AiNarrativeService _service =
-      AiNarrativeService();
+  final AiNarrativeService _service = AiNarrativeService();
 
   bool saving = false;
   bool changed = false;
 
-  Future<String?> _reviewNote({
-    required String title,
-  }) {
+  Future<String?> _reviewNote({required String title}) {
     final controller = TextEditingController(
       text: widget.record.adminReviewNote,
     );
@@ -4570,21 +4764,17 @@ class _AdminNarrativeReviewScreenState
           maxLines: 6,
           decoration: const InputDecoration(
             labelText: 'Administrator Note',
-            hintText:
-                'Optional verification or correction note',
+            hintText: 'Optional verification or correction note',
           ),
         ),
         actions: [
           TextButton(
-            onPressed: () =>
-                Navigator.pop(dialogContext),
+            onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(
-              dialogContext,
-              controller.text.trim(),
-            ),
+            onPressed: () =>
+                Navigator.pop(dialogContext, controller.text.trim()),
             child: const Text('Save Review'),
           ),
         ],
@@ -4596,8 +4786,7 @@ class _AdminNarrativeReviewScreenState
     if (saving) return;
 
     final note = await _reviewNote(
-      title: status ==
-              AiNarrativeReviewStatus.verified
+      title: status == AiNarrativeReviewStatus.verified
           ? 'Mark Narrative Verified'
           : 'Mark Narrative Needs Review',
     );
@@ -4620,8 +4809,7 @@ class _AdminNarrativeReviewScreenState
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            status ==
-                    AiNarrativeReviewStatus.verified
+            status == AiNarrativeReviewStatus.verified
                 ? 'Narrative marked Verified.'
                 : 'Narrative marked Needs Review.',
           ),
@@ -4633,9 +4821,9 @@ class _AdminNarrativeReviewScreenState
     } catch (e) {
       if (!mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString())),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.toString())));
     } finally {
       if (mounted) {
         setState(() => saving = false);
@@ -4647,18 +4835,18 @@ class _AdminNarrativeReviewScreenState
   Widget build(BuildContext context) {
     final record = widget.record;
     final date = record.createdAtMillis > 0
-        ? DateTime.fromMillisecondsSinceEpoch(
-            record.createdAtMillis,
-          )
+        ? DateTime.fromMillisecondsSinceEpoch(record.createdAtMillis)
         : null;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Verify AI Narrative'),
+        title: const HeritagePageTitle(
+          text: 'Verify AI Narrative',
+          icon: Icons.auto_awesome_rounded,
+        ),
       ),
       body: ListView(
-        padding:
-            const EdgeInsets.fromLTRB(18, 18, 18, 40),
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
         children: [
           SectionTitle(
             title: record.siteName,
@@ -4703,9 +4891,7 @@ class _AdminNarrativeReviewScreenState
           ElevatedButton.icon(
             onPressed: saving
                 ? null
-                : () => _review(
-                      AiNarrativeReviewStatus.verified,
-                    ),
+                : () => _review(AiNarrativeReviewStatus.verified),
             icon: const Icon(Icons.verified_rounded),
             label: const Text('Mark Verified'),
             style: mainButtonStyle(),
@@ -4714,12 +4900,8 @@ class _AdminNarrativeReviewScreenState
           OutlinedButton.icon(
             onPressed: saving
                 ? null
-                : () => _review(
-                      AiNarrativeReviewStatus
-                          .needsReview,
-                    ),
-            icon:
-                const Icon(Icons.warning_amber_rounded),
+                : () => _review(AiNarrativeReviewStatus.needsReview),
+            icon: const Icon(Icons.warning_amber_rounded),
             label: const Text('Needs Review'),
           ),
         ],
@@ -4732,14 +4914,11 @@ class AdminAnalyticsScreen extends StatefulWidget {
   const AdminAnalyticsScreen({super.key});
 
   @override
-  State<AdminAnalyticsScreen> createState() =>
-      _AdminAnalyticsScreenState();
+  State<AdminAnalyticsScreen> createState() => _AdminAnalyticsScreenState();
 }
 
-class _AdminAnalyticsScreenState
-    extends State<AdminAnalyticsScreen> {
-  final AdminAnalyticsService _analyticsService =
-      AdminAnalyticsService();
+class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
+  final AdminAnalyticsService _analyticsService = AdminAnalyticsService();
   final AdminReportService _reportService = AdminReportService();
 
   late Future<AdminAnalyticsSnapshot> _analyticsFuture;
@@ -4811,10 +4990,7 @@ class _AdminAnalyticsScreenState
           children: [
             CircleAvatar(
               backgroundColor: AppColors.gold.withOpacity(0.22),
-              child: Icon(
-                icon,
-                color: AppColors.brown,
-              ),
+              child: Icon(icon, color: AppColors.brown),
             ),
             const SizedBox(width: 13),
             Expanded(
@@ -4826,21 +5002,19 @@ class _AdminAnalyticsScreenState
                     style: const TextStyle(
                       fontSize: 25,
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                   const SizedBox(height: 2),
                   Text(
                     label,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w900,
-                    ),
+                    style: const TextStyle(fontWeight: FontWeight.w900),
                   ),
                   const SizedBox(height: 4),
                   Text(
                     subtitle,
                     style: const TextStyle(
-                      color: Colors.black54,
+                      color: AppColors.textMuted,
                       height: 1.3,
                     ),
                   ),
@@ -4872,7 +5046,7 @@ class _AdminAnalyticsScreenState
                   label,
                   style: const TextStyle(
                     fontWeight: FontWeight.w800,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
               ),
@@ -4891,7 +5065,7 @@ class _AdminAnalyticsScreenState
             child: LinearProgressIndicator(
               value: ratio.clamp(0.0, 1.0),
               minHeight: 10,
-              backgroundColor: Colors.black12,
+              backgroundColor: AppColors.surfaceMuted,
             ),
           ),
         ],
@@ -4926,7 +5100,7 @@ class _AdminAnalyticsScreenState
               label,
               style: const TextStyle(
                 fontWeight: FontWeight.w800,
-                color: AppColors.deepBrown,
+                color: AppColors.textPrimary,
               ),
             ),
           ),
@@ -4958,16 +5132,13 @@ class _AdminAnalyticsScreenState
               style: const TextStyle(
                 fontSize: 18,
                 fontWeight: FontWeight.w900,
-                color: AppColors.deepBrown,
+                color: AppColors.textPrimary,
               ),
             ),
             const SizedBox(height: 4),
             Text(
               subtitle,
-              style: const TextStyle(
-                color: Colors.black54,
-                height: 1.35,
-              ),
+              style: const TextStyle(color: AppColors.textMuted, height: 1.35),
             ),
             const SizedBox(height: 16),
             ...children,
@@ -4981,19 +5152,15 @@ class _AdminAnalyticsScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('System Summary'),
+        title: const HeritagePageTitle(
+          text: 'System Summary',
+          icon: Icons.dashboard_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
             onPressed: _refresh,
             icon: const Icon(Icons.refresh_rounded),
-          ),
-          IconButton(
-            tooltip: 'Logout',
-            onPressed: () async {
-              await AuthService().logout();
-            },
-            icon: const Icon(Icons.logout_rounded),
           ),
         ],
       ),
@@ -5002,11 +5169,9 @@ class _AdminAnalyticsScreenState
         child: FutureBuilder<AdminAnalyticsSnapshot>(
           future: _analyticsFuture,
           builder: (context, snapshot) {
-            if (snapshot.connectionState ==
-                ConnectionState.waiting) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
               return ListView(
-                physics:
-                    const AlwaysScrollableScrollPhysics(),
+                physics: const AlwaysScrollableScrollPhysics(),
                 children: const [
                   SizedBox(height: 240),
                   Center(child: CircularProgressIndicator()),
@@ -5016,8 +5181,7 @@ class _AdminAnalyticsScreenState
 
             if (snapshot.hasError || !snapshot.hasData) {
               return ListView(
-                physics:
-                    const AlwaysScrollableScrollPhysics(),
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.all(18),
                 children: [
                   const InfoCard(
@@ -5030,8 +5194,7 @@ class _AdminAnalyticsScreenState
                     const SizedBox(height: 10),
                     Text(
                       snapshot.error.toString(),
-                      style:
-                          const TextStyle(color: Colors.black54),
+                      style: const TextStyle(color: AppColors.textMuted),
                     ),
                   ],
                 ],
@@ -5039,14 +5202,11 @@ class _AdminAnalyticsScreenState
             }
 
             final analytics = snapshot.data!;
-            final approvalPercent =
-                (analytics.approvalRate * 100).round();
+            final approvalPercent = (analytics.approvalRate * 100).round();
 
             return ListView(
-              physics:
-                  const AlwaysScrollableScrollPhysics(),
-              padding:
-                  const EdgeInsets.fromLTRB(18, 18, 18, 40),
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
               children: [
                 const SectionTitle(
                   title: 'System Summary',
@@ -5197,21 +5357,18 @@ class _AdminAnalyticsScreenState
                       ? const [
                           Text(
                             'No site-view activity has been recorded yet.',
-                            style: TextStyle(color: Colors.black54),
+                            style: TextStyle(color: AppColors.textMuted),
                           ),
                         ]
-                      : List.generate(
-                          analytics.topViewedSites.length,
-                          (index) {
-                            final item = analytics.topViewedSites[index];
-                            return _rankingRow(
-                              rank: index + 1,
-                              label: item.siteName,
-                              value: item.count,
-                              suffix: item.count == 1 ? 'view' : 'views',
-                            );
-                          },
-                        ),
+                      : List.generate(analytics.topViewedSites.length, (index) {
+                          final item = analytics.topViewedSites[index];
+                          return _rankingRow(
+                            rank: index + 1,
+                            label: item.siteName,
+                            value: item.count,
+                            suffix: item.count == 1 ? 'view' : 'views',
+                          );
+                        }),
                 ),
                 _analyticsSection(
                   title: 'Most Bookmarked Heritage Sites',
@@ -5221,21 +5378,20 @@ class _AdminAnalyticsScreenState
                       ? const [
                           Text(
                             'No heritage-site bookmarks are available yet.',
-                            style: TextStyle(color: Colors.black54),
+                            style: TextStyle(color: AppColors.textMuted),
                           ),
                         ]
-                      : List.generate(
-                          analytics.topBookmarkedSites.length,
-                          (index) {
-                            final item = analytics.topBookmarkedSites[index];
-                            return _rankingRow(
-                              rank: index + 1,
-                              label: item.siteName,
-                              value: item.count,
-                              suffix: item.count == 1 ? 'bookmark' : 'bookmarks',
-                            );
-                          },
-                        ),
+                      : List.generate(analytics.topBookmarkedSites.length, (
+                          index,
+                        ) {
+                          final item = analytics.topBookmarkedSites[index];
+                          return _rankingRow(
+                            rank: index + 1,
+                            label: item.siteName,
+                            value: item.count,
+                            suffix: item.count == 1 ? 'bookmark' : 'bookmarks',
+                          );
+                        }),
                 ),
                 const SizedBox(height: 8),
                 Card(
@@ -5258,7 +5414,7 @@ class _AdminAnalyticsScreenState
                       'Generate PDF Report',
                       style: TextStyle(
                         fontWeight: FontWeight.w900,
-                        color: AppColors.deepBrown,
+                        color: AppColors.textPrimary,
                       ),
                     ),
                     subtitle: Text(
@@ -5290,8 +5446,7 @@ class AdminUsersScreen extends StatefulWidget {
 
 class _AdminUsersScreenState extends State<AdminUsersScreen> {
   final UserService _userService = UserService();
-  final TextEditingController _searchController =
-      TextEditingController();
+  final TextEditingController _searchController = TextEditingController();
 
   late Future<List<UserProfile>> _usersFuture;
   String searchText = '';
@@ -5319,33 +5474,27 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
     await _usersFuture;
   }
 
-  List<UserProfile> _filteredUsers(
-    List<UserProfile> users,
-  ) {
+  List<UserProfile> _filteredUsers(List<UserProfile> users) {
     final query = searchText.trim().toLowerCase();
 
     return users.where((profile) {
-      final matchesSearch = query.isEmpty ||
+      final matchesSearch =
+          query.isEmpty ||
           profile.fullName.toLowerCase().contains(query) ||
           profile.email.toLowerCase().contains(query) ||
-          UserRoles.label(profile.role)
-              .toLowerCase()
-              .contains(query);
+          UserRoles.label(profile.role).toLowerCase().contains(query);
 
-      final matchesRole =
-          selectedRole == 'all' || profile.role == selectedRole;
+      final matchesRole = selectedRole == 'all' || profile.role == selectedRole;
 
-      final matchesStatus = selectedStatus == 'all' ||
+      final matchesStatus =
+          selectedStatus == 'all' ||
           profile.accountStatus.toLowerCase() == selectedStatus;
 
       return matchesSearch && matchesRole && matchesStatus;
     }).toList();
   }
 
-  int _countRole(
-    List<UserProfile> users,
-    String role,
-  ) {
+  int _countRole(List<UserProfile> users, String role) {
     return users.where((user) => user.role == role).length;
   }
 
@@ -5353,9 +5502,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
     final changed = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) => AdminUserDetailScreen(
-          profile: profile,
-        ),
+        builder: (_) => AdminUserDetailScreen(profile: profile),
       ),
     );
 
@@ -5380,7 +5527,10 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Manage Users'),
+        title: const HeritagePageTitle(
+          text: 'Manage Users',
+          icon: Icons.manage_accounts_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -5394,11 +5544,9 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
         child: FutureBuilder<List<UserProfile>>(
           future: _usersFuture,
           builder: (context, snapshot) {
-            if (snapshot.connectionState ==
-                ConnectionState.waiting) {
+            if (snapshot.connectionState == ConnectionState.waiting) {
               return ListView(
-                physics:
-                    const AlwaysScrollableScrollPhysics(),
+                physics: const AlwaysScrollableScrollPhysics(),
                 children: const [
                   SizedBox(height: 240),
                   Center(child: CircularProgressIndicator()),
@@ -5408,8 +5556,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
 
             if (snapshot.hasError) {
               return ListView(
-                physics:
-                    const AlwaysScrollableScrollPhysics(),
+                physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.all(18),
                 children: [
                   const InfoCard(
@@ -5421,8 +5568,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                   const SizedBox(height: 10),
                   Text(
                     snapshot.error.toString(),
-                    style:
-                        const TextStyle(color: Colors.black54),
+                    style: const TextStyle(color: AppColors.textMuted),
                   ),
                 ],
               );
@@ -5431,24 +5577,16 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
             final users = snapshot.data ?? const [];
             final filtered = _filteredUsers(users);
 
-            final touristCount = _countRole(
-              users,
-              UserRoles.tourist,
-            );
+            final touristCount = _countRole(users, UserRoles.tourist);
             final contributorCount = _countRole(
               users,
               UserRoles.communityContributor,
             );
-            final adminCount = _countRole(
-              users,
-              UserRoles.admin,
-            );
+            final adminCount = _countRole(users, UserRoles.admin);
 
             return ListView(
-              physics:
-                  const AlwaysScrollableScrollPhysics(),
-              padding:
-                  const EdgeInsets.fromLTRB(18, 18, 18, 40),
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
               children: [
                 const SectionTitle(
                   title: 'Admin User Management',
@@ -5478,8 +5616,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                     _AdminSummaryChip(
                       label: 'Admins',
                       count: adminCount,
-                      icon:
-                          Icons.admin_panel_settings_rounded,
+                      icon: Icons.admin_panel_settings_rounded,
                     ),
                   ],
                 ),
@@ -5489,30 +5626,30 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                   onChanged: (value) {
                     setState(() => searchText = value);
                   },
-                  decoration: inputDecoration(
-                    label: 'Search Users',
-                    icon: Icons.search_rounded,
-                  ).copyWith(
-                    hintText: 'Name, email, or role',
-                    suffixIcon: searchText.isEmpty
-                        ? null
-                        : IconButton(
-                            tooltip: 'Clear',
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() => searchText = '');
-                            },
-                            icon:
-                                const Icon(Icons.close_rounded),
-                          ),
-                  ),
+                  decoration:
+                      inputDecoration(
+                        label: 'Search Users',
+                        icon: Icons.search_rounded,
+                      ).copyWith(
+                        hintText: 'Name, email, or role',
+                        suffixIcon: searchText.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'Clear',
+                                onPressed: () {
+                                  _searchController.clear();
+                                  setState(() => searchText = '');
+                                },
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                      ),
                 ),
                 const SizedBox(height: 14),
                 const Text(
                   'Role',
                   style: TextStyle(
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -5524,45 +5661,34 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                         label: 'All',
                         selected: selectedRole == 'all',
                         onTap: () {
-                          setState(
-                            () => selectedRole = 'all',
-                          );
+                          setState(() => selectedRole = 'all');
                         },
                       ),
                       const SizedBox(width: 8),
                       _filterChip(
                         label: 'Tourist',
-                        selected:
-                            selectedRole == UserRoles.tourist,
+                        selected: selectedRole == UserRoles.tourist,
                         onTap: () {
-                          setState(
-                            () => selectedRole =
-                                UserRoles.tourist,
-                          );
+                          setState(() => selectedRole = UserRoles.tourist);
                         },
                       ),
                       const SizedBox(width: 8),
                       _filterChip(
                         label: 'Contributor',
-                        selected: selectedRole ==
-                            UserRoles.communityContributor,
+                        selected:
+                            selectedRole == UserRoles.communityContributor,
                         onTap: () {
                           setState(
-                            () => selectedRole =
-                                UserRoles.communityContributor,
+                            () => selectedRole = UserRoles.communityContributor,
                           );
                         },
                       ),
                       const SizedBox(width: 8),
                       _filterChip(
                         label: 'Administrator',
-                        selected:
-                            selectedRole == UserRoles.admin,
+                        selected: selectedRole == UserRoles.admin,
                         onTap: () {
-                          setState(
-                            () => selectedRole =
-                                UserRoles.admin,
-                          );
+                          setState(() => selectedRole = UserRoles.admin);
                         },
                       ),
                     ],
@@ -5573,7 +5699,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                   'Account Status',
                   style: TextStyle(
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -5583,32 +5709,23 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                       label: 'All',
                       selected: selectedStatus == 'all',
                       onTap: () {
-                        setState(
-                          () => selectedStatus = 'all',
-                        );
+                        setState(() => selectedStatus = 'all');
                       },
                     ),
                     const SizedBox(width: 8),
                     _filterChip(
                       label: 'Active',
-                      selected:
-                          selectedStatus == 'active',
+                      selected: selectedStatus == 'active',
                       onTap: () {
-                        setState(
-                          () => selectedStatus = 'active',
-                        );
+                        setState(() => selectedStatus = 'active');
                       },
                     ),
                     const SizedBox(width: 8),
                     _filterChip(
                       label: 'Suspended',
-                      selected:
-                          selectedStatus == 'suspended',
+                      selected: selectedStatus == 'suspended',
                       onTap: () {
-                        setState(
-                          () =>
-                              selectedStatus = 'suspended',
-                        );
+                        setState(() => selectedStatus = 'suspended');
                       },
                     ),
                   ],
@@ -5624,23 +5741,18 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                 else
                   ...filtered.map(
                     (profile) => Card(
-                      margin:
-                          const EdgeInsets.only(bottom: 12),
+                      margin: const EdgeInsets.only(bottom: 12),
                       child: ListTile(
-                        contentPadding:
-                            const EdgeInsets.symmetric(
+                        contentPadding: const EdgeInsets.symmetric(
                           horizontal: 16,
                           vertical: 10,
                         ),
                         leading: CircleAvatar(
-                          backgroundColor:
-                              AppColors.gold.withOpacity(0.25),
+                          backgroundColor: AppColors.gold.withOpacity(0.25),
                           child: Icon(
                             profile.isAdmin
-                                ? Icons
-                                    .admin_panel_settings_rounded
-                                : profile
-                                      .isCommunityContributor
+                                ? Icons.admin_panel_settings_rounded
+                                : profile.isCommunityContributor
                                 ? Icons.edit_note_rounded
                                 : Icons.person_rounded,
                             color: AppColors.brown,
@@ -5652,12 +5764,11 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                               : profile.fullName,
                           style: const TextStyle(
                             fontWeight: FontWeight.w900,
-                            color: AppColors.deepBrown,
+                            color: AppColors.textPrimary,
                           ),
                         ),
                         subtitle: Padding(
-                          padding:
-                              const EdgeInsets.only(top: 5),
+                          padding: const EdgeInsets.only(top: 5),
                           child: Text(
                             '${profile.email}\n'
                             '${UserRoles.label(profile.role)} • '
@@ -5665,9 +5776,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                           ),
                         ),
                         isThreeLine: true,
-                        trailing: const Icon(
-                          Icons.chevron_right_rounded,
-                        ),
+                        trailing: const Icon(Icons.chevron_right_rounded),
                         onTap: () => _openUser(profile),
                       ),
                     ),
@@ -5684,18 +5793,13 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
 class AdminUserDetailScreen extends StatefulWidget {
   final UserProfile profile;
 
-  const AdminUserDetailScreen({
-    super.key,
-    required this.profile,
-  });
+  const AdminUserDetailScreen({super.key, required this.profile});
 
   @override
-  State<AdminUserDetailScreen> createState() =>
-      _AdminUserDetailScreenState();
+  State<AdminUserDetailScreen> createState() => _AdminUserDetailScreenState();
 }
 
-class _AdminUserDetailScreenState
-    extends State<AdminUserDetailScreen> {
+class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
   final UserService _userService = UserService();
 
   late String accountStatus;
@@ -5715,9 +5819,7 @@ class _AdminUserDetailScreenState
       return 'Not available';
     }
 
-    final date = DateTime.fromMillisecondsSinceEpoch(
-      profile.createdAtMillis,
-    );
+    final date = DateTime.fromMillisecondsSinceEpoch(profile.createdAtMillis);
 
     final month = date.month.toString().padLeft(2, '0');
     final day = date.day.toString().padLeft(2, '0');
@@ -5731,10 +5833,7 @@ class _AdminUserDetailScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
@@ -5743,20 +5842,15 @@ class _AdminUserDetailScreenState
       return;
     }
 
-    if (profile.isAdmin ||
-        _userService.isAuthorizedAdminEmail(
-          profile.email,
-        )) {
-      _showMessage(
-        'Administrator accounts cannot be suspended.',
-      );
+    if (profile.isAdmin || _userService.isAuthorizedAdminEmail(profile.email)) {
+      _showMessage('Administrator accounts cannot be suspended.');
       return;
     }
 
-    final action =
-        status == 'suspended' ? 'Suspend' : 'Reactivate';
+    final action = status == 'suspended' ? 'Suspend' : 'Reactivate';
 
-    final confirmed = await showDialog<bool>(
+    final confirmed =
+        await showDialog<bool>(
           context: context,
           builder: (dialogContext) {
             return AlertDialog(
@@ -5768,13 +5862,11 @@ class _AdminUserDetailScreenState
               ),
               actions: [
                 TextButton(
-                  onPressed: () =>
-                      Navigator.pop(dialogContext, false),
+                  onPressed: () => Navigator.pop(dialogContext, false),
                   child: const Text('Cancel'),
                 ),
                 FilledButton(
-                  onPressed: () =>
-                      Navigator.pop(dialogContext, true),
+                  onPressed: () => Navigator.pop(dialogContext, true),
                   child: Text(action),
                 ),
               ],
@@ -5788,10 +5880,7 @@ class _AdminUserDetailScreenState
     setState(() => saving = true);
 
     try {
-      await _userService.updateAccountStatus(
-        profile: profile,
-        status: status,
-      );
+      await _userService.updateAccountStatus(profile: profile, status: status);
 
       if (!mounted) return;
 
@@ -5801,9 +5890,7 @@ class _AdminUserDetailScreenState
       });
 
       _showMessage(
-        status == 'suspended'
-            ? 'Account suspended.'
-            : 'Account reactivated.',
+        status == 'suspended' ? 'Account suspended.' : 'Account reactivated.',
       );
     } catch (e) {
       _showMessage(
@@ -5829,11 +5916,7 @@ class _AdminUserDetailScreenState
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(
-            icon,
-            size: 21,
-            color: AppColors.brown,
-          ),
+          Icon(icon, size: 21, color: AppColors.brown),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -5844,18 +5927,16 @@ class _AdminUserDetailScreenState
                   style: const TextStyle(
                     fontSize: 12,
                     fontWeight: FontWeight.w800,
-                    color: Colors.black54,
+                    color: AppColors.textMuted,
                   ),
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  value.trim().isEmpty
-                      ? 'Not available'
-                      : value,
+                  value.trim().isEmpty ? 'Not available' : value,
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
               ],
@@ -5868,10 +5949,8 @@ class _AdminUserDetailScreenState
 
   @override
   Widget build(BuildContext context) {
-    final isProtectedAdmin = profile.isAdmin ||
-        _userService.isAuthorizedAdminEmail(
-          profile.email,
-        );
+    final isProtectedAdmin =
+        profile.isAdmin || _userService.isAuthorizedAdminEmail(profile.email);
 
     return PopScope(
       canPop: false,
@@ -5881,18 +5960,19 @@ class _AdminUserDetailScreenState
       },
       child: Scaffold(
         appBar: AppBar(
-          title: const Text('User Details'),
+          title: const HeritagePageTitle(
+            text: 'User Details',
+            icon: Icons.person_search_rounded,
+          ),
         ),
         body: ListView(
-          padding:
-              const EdgeInsets.fromLTRB(18, 18, 18, 40),
+          padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
           children: [
             SectionTitle(
               title: profile.fullName.trim().isEmpty
                   ? 'HeritageBot User'
                   : profile.fullName,
-              subtitle:
-                  'Registered HeritageBot account information.',
+              subtitle: 'Registered HeritageBot account information.',
             ),
             const SizedBox(height: 14),
             Card(
@@ -5909,8 +5989,7 @@ class _AdminUserDetailScreenState
                     _detailRow(
                       icon: Icons.badge_rounded,
                       label: 'User Role',
-                      value:
-                          UserRoles.label(profile.role),
+                      value: UserRoles.label(profile.role),
                     ),
                     const Divider(),
                     _detailRow(
@@ -5926,8 +6005,7 @@ class _AdminUserDetailScreenState
                     ),
                     const Divider(),
                     _detailRow(
-                      icon:
-                          Icons.manage_accounts_rounded,
+                      icon: Icons.manage_accounts_rounded,
                       label: 'Account Status',
                       value: accountStatus.toUpperCase(),
                     ),
@@ -5938,40 +6016,23 @@ class _AdminUserDetailScreenState
             const SizedBox(height: 16),
             if (isProtectedAdmin)
               const InfoCard(
-                icon:
-                    Icons.admin_panel_settings_rounded,
+                icon: Icons.admin_panel_settings_rounded,
                 title: 'Protected Administrator',
                 body:
                     'Authorized administrator accounts remain active and cannot be suspended from user management.',
               )
             else if (accountStatus == 'active')
               ElevatedButton.icon(
-                onPressed: saving
-                    ? null
-                    : () => _setStatus('suspended'),
-                icon: const Icon(
-                  Icons.person_off_rounded,
-                ),
-                label: Text(
-                  saving
-                      ? 'Updating...'
-                      : 'Suspend Account',
-                ),
+                onPressed: saving ? null : () => _setStatus('suspended'),
+                icon: const Icon(Icons.person_off_rounded),
+                label: Text(saving ? 'Updating...' : 'Suspend Account'),
                 style: mainButtonStyle(),
               )
             else
               ElevatedButton.icon(
-                onPressed: saving
-                    ? null
-                    : () => _setStatus('active'),
-                icon: const Icon(
-                  Icons.person_add_alt_1_rounded,
-                ),
-                label: Text(
-                  saving
-                      ? 'Updating...'
-                      : 'Reactivate Account',
-                ),
+                onPressed: saving ? null : () => _setStatus('active'),
+                icon: const Icon(Icons.person_add_alt_1_rounded),
+                label: Text(saving ? 'Updating...' : 'Reactivate Account'),
                 style: mainButtonStyle(),
               ),
           ],
@@ -5989,8 +6050,7 @@ class AdminHeritageSitesScreen extends StatefulWidget {
       _AdminHeritageSitesScreenState();
 }
 
-class _AdminHeritageSitesScreenState
-    extends State<AdminHeritageSitesScreen> {
+class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
   final HeritageSiteService _siteService = HeritageSiteService();
 
   late Future<List<HeritagePlace>> _sitesFuture;
@@ -6017,10 +6077,7 @@ class _AdminHeritageSitesScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
@@ -6051,16 +6108,10 @@ class _AdminHeritageSitesScreenState
     }
   }
 
-  Future<void> _openEditor({
-    HeritagePlace? site,
-  }) async {
+  Future<void> _openEditor({HeritagePlace? site}) async {
     final changed = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(
-        builder: (_) => HeritageSiteEditorScreen(
-          site: site,
-        ),
-      ),
+      MaterialPageRoute(builder: (_) => HeritageSiteEditorScreen(site: site)),
     );
 
     if (changed == true && mounted) {
@@ -6068,19 +6119,14 @@ class _AdminHeritageSitesScreenState
     }
   }
 
-  Future<void> _toggleActive(
-    HeritagePlace site,
-    bool value,
-  ) async {
+  Future<void> _toggleActive(HeritagePlace site, bool value) async {
     try {
       await _siteService.setActive(site, value);
 
       if (!mounted) return;
 
       _showMessage(
-        value
-            ? '${site.name} is now active.'
-            : '${site.name} is now inactive.',
+        value ? '${site.name} is now active.' : '${site.name} is now inactive.',
       );
 
       await _refresh();
@@ -6095,7 +6141,8 @@ class _AdminHeritageSitesScreenState
   }
 
   Future<void> _deleteSite(HeritagePlace site) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed =
+        await showDialog<bool>(
           context: context,
           builder: (dialogContext) {
             return AlertDialog(
@@ -6107,17 +6154,11 @@ class _AdminHeritageSitesScreenState
               ),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.pop(
-                    dialogContext,
-                    false,
-                  ),
+                  onPressed: () => Navigator.pop(dialogContext, false),
                   child: const Text('Cancel'),
                 ),
                 FilledButton(
-                  onPressed: () => Navigator.pop(
-                    dialogContext,
-                    true,
-                  ),
+                  onPressed: () => Navigator.pop(dialogContext, true),
                   child: const Text('Delete'),
                 ),
               ],
@@ -6147,10 +6188,7 @@ class _AdminHeritageSitesScreenState
 
   Widget _siteTypeChip(HeritagePlace site) {
     return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: 10,
-        vertical: 5,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
         color: AppColors.gold.withOpacity(0.18),
         borderRadius: BorderRadius.circular(999),
@@ -6160,7 +6198,7 @@ class _AdminHeritageSitesScreenState
         style: const TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w900,
-          color: AppColors.brown,
+          color: AppColors.gold,
         ),
       ),
     );
@@ -6170,7 +6208,10 @@ class _AdminHeritageSitesScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Heritage Sites'),
+        title: const HeritagePageTitle(
+          text: 'Heritage Sites',
+          icon: Icons.location_city_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -6213,7 +6254,7 @@ class _AdminHeritageSitesScreenState
                   const SizedBox(height: 10),
                   Text(
                     snapshot.error.toString(),
-                    style: const TextStyle(color: Colors.black54),
+                    style: const TextStyle(color: AppColors.textMuted),
                   ),
                 ],
               );
@@ -6240,8 +6281,7 @@ class _AdminHeritageSitesScreenState
                   ),
                   const SizedBox(height: 14),
                   ElevatedButton.icon(
-                    onPressed:
-                        initializing ? null : _initializeDefaults,
+                    onPressed: initializing ? null : _initializeDefaults,
                     icon: initializing
                         ? const SizedBox(
                             width: 18,
@@ -6277,8 +6317,7 @@ class _AdminHeritageSitesScreenState
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Row(
-                              crossAxisAlignment:
-                                  CrossAxisAlignment.start,
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Icon(
                                   site.isTesting
@@ -6293,7 +6332,7 @@ class _AdminHeritageSitesScreenState
                                     style: const TextStyle(
                                       fontSize: 17,
                                       fontWeight: FontWeight.w900,
-                                      color: AppColors.deepBrown,
+                                      color: AppColors.textPrimary,
                                     ),
                                   ),
                                 ),
@@ -6304,7 +6343,7 @@ class _AdminHeritageSitesScreenState
                             Text(
                               site.location,
                               style: const TextStyle(
-                                color: Colors.black54,
+                                color: AppColors.textMuted,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
@@ -6315,7 +6354,7 @@ class _AdminHeritageSitesScreenState
                               'Radius ${site.detectionRadiusMeters.toStringAsFixed(0)} m',
                               style: const TextStyle(
                                 fontSize: 12,
-                                color: Colors.black54,
+                                color: AppColors.textMuted,
                               ),
                             ),
                             const SizedBox(height: 10),
@@ -6330,9 +6369,7 @@ class _AdminHeritageSitesScreenState
                               contentPadding: EdgeInsets.zero,
                               title: const Text(
                                 'Active in HeritageBot',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                ),
+                                style: TextStyle(fontWeight: FontWeight.w800),
                               ),
                               subtitle: Text(
                                 site.isActive
@@ -6340,24 +6377,19 @@ class _AdminHeritageSitesScreenState
                                     : 'Hidden from tourist/contributor site features.',
                               ),
                               value: site.isActive,
-                              onChanged: (value) =>
-                                  _toggleActive(site, value),
+                              onChanged: (value) => _toggleActive(site, value),
                             ),
                             Row(
-                              mainAxisAlignment:
-                                  MainAxisAlignment.end,
+                              mainAxisAlignment: MainAxisAlignment.end,
                               children: [
                                 TextButton.icon(
-                                  onPressed: () =>
-                                      _openEditor(site: site),
-                                  icon:
-                                      const Icon(Icons.edit_rounded),
+                                  onPressed: () => _openEditor(site: site),
+                                  icon: const Icon(Icons.edit_rounded),
                                   label: const Text('Edit'),
                                 ),
                                 const SizedBox(width: 6),
                                 TextButton.icon(
-                                  onPressed: () =>
-                                      _deleteSite(site),
+                                  onPressed: () => _deleteSite(site),
                                   icon: const Icon(
                                     Icons.delete_outline_rounded,
                                   ),
@@ -6383,18 +6415,14 @@ class _AdminHeritageSitesScreenState
 class HeritageSiteEditorScreen extends StatefulWidget {
   final HeritagePlace? site;
 
-  const HeritageSiteEditorScreen({
-    super.key,
-    this.site,
-  });
+  const HeritageSiteEditorScreen({super.key, this.site});
 
   @override
   State<HeritageSiteEditorScreen> createState() =>
       _HeritageSiteEditorScreenState();
 }
 
-class _HeritageSiteEditorScreenState
-    extends State<HeritageSiteEditorScreen> {
+class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
   final HeritageSiteService _siteService = HeritageSiteService();
   final HeritageMediaService _mediaService = HeritageMediaService();
   final ImagePicker _imagePicker = ImagePicker();
@@ -6426,12 +6454,8 @@ class _HeritageSiteEditorScreenState
 
     final site = widget.site;
 
-    nameController = TextEditingController(
-      text: site?.name ?? '',
-    );
-    locationController = TextEditingController(
-      text: site?.location ?? '',
-    );
+    nameController = TextEditingController(text: site?.name ?? '');
+    locationController = TextEditingController(text: site?.location ?? '');
     latitudeController = TextEditingController(
       text: site == null ? '' : site.lat.toString(),
     );
@@ -6443,18 +6467,12 @@ class _HeritageSiteEditorScreenState
           ? '20000'
           : site.detectionRadiusMeters.toStringAsFixed(0),
     );
-    factsController = TextEditingController(
-      text: site?.historicalFacts ?? '',
-    );
+    factsController = TextEditingController(text: site?.historicalFacts ?? '');
     wikipediaController = TextEditingController(
       text: site?.wikipediaTitle ?? '',
     );
-    videoTitleController = TextEditingController(
-      text: site?.videoTitle ?? '',
-    );
-    videoAssetController = TextEditingController(
-      text: site?.videoAsset ?? '',
-    );
+    videoTitleController = TextEditingController(text: site?.videoTitle ?? '');
+    videoAssetController = TextEditingController(text: site?.videoAsset ?? '');
 
     isTesting = site?.isTesting ?? false;
     isActive = site?.isActive ?? true;
@@ -6481,17 +6499,15 @@ class _HeritageSiteEditorScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
       );
   }
 
   Future<void> _pickSitePhotos() async {
     if (saving) return;
 
-    final remaining = HeritageMediaService.maxImages -
+    final remaining =
+        HeritageMediaService.maxImages -
         existingSiteImages.length -
         selectedSiteImages.length;
 
@@ -6502,9 +6518,7 @@ class _HeritageSiteEditorScreenState
       return;
     }
 
-    final picked = await _imagePicker.pickMultiImage(
-      imageQuality: 88,
-    );
+    final picked = await _imagePicker.pickMultiImage(imageQuality: 88);
 
     if (picked.isEmpty || !mounted) return;
 
@@ -6537,27 +6551,17 @@ class _HeritageSiteEditorScreenState
   Future<void> _save() async {
     FocusScope.of(context).unfocus();
 
-    final lat = double.tryParse(
-      latitudeController.text.trim(),
-    );
-    final lng = double.tryParse(
-      longitudeController.text.trim(),
-    );
-    final radius = double.tryParse(
-      radiusController.text.trim(),
-    );
+    final lat = double.tryParse(latitudeController.text.trim());
+    final lng = double.tryParse(longitudeController.text.trim());
+    final radius = double.tryParse(radiusController.text.trim());
 
     if (lat == null || lng == null) {
-      _showMessage(
-        'Please enter valid latitude and longitude values.',
-      );
+      _showMessage('Please enter valid latitude and longitude values.');
       return;
     }
 
     if (radius == null || radius < 10 || radius > 50000) {
-      _showMessage(
-        'Detection radius must be between 10 and 50000 meters.',
-      );
+      _showMessage('Detection radius must be between 10 and 50000 meters.');
       return;
     }
 
@@ -6598,14 +6602,11 @@ class _HeritageSiteEditorScreenState
           lng: lng,
           historicalFacts: factsController.text.trim(),
           videoTitle: videoTitleController.text.trim(),
-          videoAsset: uploadedVideo ??
-              (manualVideo.isEmpty ? null : manualVideo),
+          videoAsset:
+              uploadedVideo ?? (manualVideo.isEmpty ? null : manualVideo),
           wikipediaTitle: wikipediaController.text.trim(),
           detectionRadiusMeters: radius,
-          imageUrls: [
-            ...existingSiteImages,
-            ...uploadedImages,
-          ],
+          imageUrls: [...existingSiteImages, ...uploadedImages],
           isTesting: isTesting,
           isActive: isActive,
         );
@@ -6661,9 +6662,7 @@ class _HeritageSiteEditorScreenState
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            isEditing
-                ? 'Heritage site updated.'
-                : 'Heritage site added.',
+            isEditing ? 'Heritage site updated.' : 'Heritage site added.',
           ),
           behavior: SnackBarBehavior.floating,
         ),
@@ -6703,10 +6702,7 @@ class _HeritageSiteEditorScreenState
       decoration: inputDecoration(
         label: label,
         icon: icon,
-      ).copyWith(
-        hintText: hint,
-        alignLabelWithHint: maxLines > 1,
-      ),
+      ).copyWith(hintText: hint, alignLabelWithHint: maxLines > 1),
     );
   }
 
@@ -6714,16 +6710,16 @@ class _HeritageSiteEditorScreenState
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          isEditing ? 'Edit Heritage Site' : 'Add Heritage Site',
+        title: HeritagePageTitle(
+          text: isEditing ? 'Edit Heritage Site' : 'Add Heritage Site',
+          icon: Icons.location_city_rounded,
         ),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
         children: [
           SectionTitle(
-            title:
-                isEditing ? 'Edit Site Information' : 'New Heritage Site',
+            title: isEditing ? 'Edit Site Information' : 'New Heritage Site',
             subtitle:
                 'These values are stored in Cloud Firestore and used by HeritageBot.',
           ),
@@ -6747,8 +6743,7 @@ class _HeritageSiteEditorScreenState
                   controller: latitudeController,
                   label: 'Latitude',
                   icon: Icons.my_location_rounded,
-                  keyboardType:
-                      const TextInputType.numberWithOptions(
+                  keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                     signed: true,
                   ),
@@ -6760,8 +6755,7 @@ class _HeritageSiteEditorScreenState
                   controller: longitudeController,
                   label: 'Longitude',
                   icon: Icons.explore_rounded,
-                  keyboardType:
-                      const TextInputType.numberWithOptions(
+                  keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                     signed: true,
                   ),
@@ -6831,7 +6825,7 @@ class _HeritageSiteEditorScreenState
                           width: 92,
                           height: 92,
                           alignment: Alignment.center,
-                          color: Colors.black12,
+                          color: AppColors.surfaceMuted,
                           child: const Icon(Icons.broken_image_rounded),
                         ),
                       ),
@@ -6840,7 +6834,7 @@ class _HeritageSiteEditorScreenState
                       top: 2,
                       right: 2,
                       child: Material(
-                        color: Colors.black54,
+                        color: AppColors.textMuted,
                         shape: const CircleBorder(),
                         child: InkWell(
                           customBorder: const CircleBorder(),
@@ -6951,9 +6945,7 @@ class _HeritageSiteEditorScreenState
                     ),
                   )
                 : const Icon(Icons.save_rounded),
-            label: Text(
-              saving ? 'Saving...' : 'Save Heritage Site',
-            ),
+            label: Text(saving ? 'Saving...' : 'Save Heritage Site'),
             style: mainButtonStyle(),
           ),
         ],
@@ -6976,27 +6968,23 @@ class _AdminSummaryChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: 14,
-        vertical: 12,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       decoration: BoxDecoration(
-        color: Colors.white,
+        // Opaque warm-cream tile for readable text on the dark heritage UI.
+        color: const Color(0xFFFFF3E4),
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: AppColors.gold.withOpacity(0.45),
-        ),
+        border: Border.all(color: const Color(0xFFD5A66B), width: 1),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, color: AppColors.brown),
+          Icon(icon, color: const Color(0xFF97591D)),
           const SizedBox(width: 8),
           Text(
             '$label: $count',
             style: const TextStyle(
               fontWeight: FontWeight.w900,
-              color: AppColors.deepBrown,
+              color: Color(0xFF27160E),
             ),
           ),
         ],
@@ -7008,10 +6996,7 @@ class _AdminSummaryChip extends StatelessWidget {
 class AdminReviewSubmissionScreen extends StatefulWidget {
   final CommunitySubmission submission;
 
-  const AdminReviewSubmissionScreen({
-    super.key,
-    required this.submission,
-  });
+  const AdminReviewSubmissionScreen({super.key, required this.submission});
 
   @override
   State<AdminReviewSubmissionScreen> createState() =>
@@ -7026,6 +7011,47 @@ class _AdminReviewSubmissionScreenState
   late final TextEditingController feedbackController;
 
   bool saving = false;
+  bool checkingFacts = false;
+  bool evidenceReviewed = false;
+  FactCheckReport? factReport;
+  String? factCheckError;
+
+  Future<void> _runFactCheck() async {
+    final matches = officialHeritagePlaces
+        .where((p) => p.id == widget.submission.heritagePlaceId)
+        .toList();
+    if (matches.isEmpty) {
+      setState(
+        () => factCheckError = 'The linked heritage site is unavailable.',
+      );
+      return;
+    }
+    setState(() {
+      checkingFacts = true;
+      factCheckError = null;
+      factReport = null;
+      evidenceReviewed = false;
+    });
+    try {
+      final report =
+          await CommunityFactCheckService(
+            apiKey: geminiApiKey,
+            modelName: geminiModel,
+          ).check(
+            place: matches.first,
+            storyTitle: widget.submission.title,
+            storyBody: StorySourceCodec.contentOnly(widget.submission.story),
+            contributorSource: StorySourceCodec.extract(
+              widget.submission.story,
+            ),
+          );
+      if (mounted) setState(() => factReport = report);
+    } catch (error) {
+      if (mounted) setState(() => factCheckError = error.toString());
+    } finally {
+      if (mounted) setState(() => checkingFacts = false);
+    }
+  }
 
   @override
   void initState() {
@@ -7044,8 +7070,40 @@ class _AdminReviewSubmissionScreenState
   Future<void> _review(String status) async {
     final feedback = feedbackController.text.trim();
 
-    if (status == CommunitySubmissionStatus.rejected &&
-        feedback.isEmpty) {
+    if (status == CommunitySubmissionStatus.approved) {
+      final source = StorySourceCodec.extract(widget.submission.story);
+      if (source == null || StorySourceCodec.validationError(source) != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Cannot approve a story without a complete reference. Ask the contributor to edit it.',
+            ),
+          ),
+        );
+        return;
+      }
+      if (factReport == null || !evidenceReviewed) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Run the AI fact checker and confirm you reviewed the original evidence first.',
+            ),
+          ),
+        );
+        return;
+      }
+      if (factReport!.verdict == 'contradicted') {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Potential contradiction found. Resolve it before approval.',
+            ),
+          ),
+        );
+        return;
+      }
+    }
+    if (status == CommunitySubmissionStatus.rejected && feedback.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
@@ -7063,7 +7121,10 @@ class _AdminReviewSubmissionScreenState
       await _submissionService.reviewSubmission(
         submissionId: widget.submission.id,
         status: status,
-        adminFeedback: feedback,
+        adminFeedback:
+            status == CommunitySubmissionStatus.approved && factReport != null
+            ? '${feedback.isEmpty ? '' : '$feedback\n'}AI advisory: ${factReport!.label}; admin confirmed evidence review.'
+            : feedback,
       );
 
       if (!mounted) return;
@@ -7122,9 +7183,7 @@ class _AdminReviewSubmissionScreenState
     setState(() => saving = true);
 
     try {
-      await _submissionService.deleteSubmissionAsAdmin(
-        widget.submission.id,
-      );
+      await _submissionService.deleteSubmissionAsAdmin(widget.submission.id);
 
       if (!mounted) return;
 
@@ -7156,7 +7215,10 @@ class _AdminReviewSubmissionScreenState
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Review Contribution'),
+        title: const HeritagePageTitle(
+          text: 'Review Contribution',
+          icon: Icons.fact_check_rounded,
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.all(18),
@@ -7177,7 +7239,8 @@ class _AdminReviewSubmissionScreenState
           InfoCard(
             icon: Icons.schedule_rounded,
             title: 'Submission Timestamp',
-            body: 'Submitted ${heritageBotTimestamp(submission.createdAtMillis)}\n'
+            body:
+                'Submitted ${heritageBotTimestamp(submission.createdAtMillis)}\n'
                 'Last updated ${heritageBotTimestamp(submission.updatedAtMillis)}',
           ),
           const SizedBox(height: 12),
@@ -7185,25 +7248,110 @@ class _AdminReviewSubmissionScreenState
             width: double.infinity,
             padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: AppColors.card,
               borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: AppColors.line),
             ),
             child: Text(
-              submission.story,
+              StorySourceCodec.contentOnly(submission.story),
               style: const TextStyle(
                 fontSize: 16,
                 height: 1.55,
-                color: AppColors.deepBrown,
+                color: AppColors.textPrimary,
               ),
             ),
           ),
+          const SizedBox(height: 12),
+          InfoCard(
+            icon: Icons.menu_book_rounded,
+            title: 'Contributor-Cited Source',
+            body: StorySourceCodec.readable(
+              StorySourceCodec.extract(submission.story),
+            ),
+          ),
+          const SizedBox(height: 12),
+          const InfoCard(
+            icon: Icons.info_outline_rounded,
+            title: 'Evidence Policy',
+            body:
+                'A submitted link is not proof. Gemini compares claims only to approved curated RAG records. Verify original references before making the final decision.',
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: saving || checkingFacts ? null : _runFactCheck,
+            icon: checkingFacts
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.fact_check_rounded),
+            label: Text(
+              checkingFacts ? 'Fact-checking...' : 'Run AI Fact Checker',
+            ),
+          ),
+          if (factCheckError != null) ...[
+            const SizedBox(height: 8),
+            InfoCard(
+              icon: Icons.error_outline_rounded,
+              title: 'AI Check Unavailable',
+              body: factCheckError!,
+            ),
+          ],
+          if (factReport != null) ...[
+            const SizedBox(height: 12),
+            InfoCard(
+              icon: Icons.fact_check_rounded,
+              title: factReport!.label,
+              body: factReport!.summary,
+            ),
+            const SizedBox(height: 8),
+            ...factReport!.claims.map(
+              (claim) => Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: InfoCard(
+                  icon: claim.verdict == 'supported'
+                      ? Icons.check_circle_outline
+                      : claim.verdict == 'contradicted'
+                      ? Icons.error_outline
+                      : Icons.help_outline,
+                  title: '${claim.verdict.toUpperCase()}: ${claim.claim}',
+                  body:
+                      '${claim.reason}\nEvidence IDs: ${claim.evidenceIds.isEmpty ? 'none' : claim.evidenceIds.join(', ')}',
+                ),
+              ),
+            ),
+            ...factReport!.evidence.asMap().entries.map(
+              (e) => Padding(
+                padding: const EdgeInsets.only(bottom: 7),
+                child: InfoCard(
+                  icon: Icons.source_rounded,
+                  title: 'H${e.key + 1}: ${e.value.sourceTitle}',
+                  body: e.value.sourceUrl.isEmpty
+                      ? 'Curated record: ${e.value.title} (no external URL stored)'
+                      : '${e.value.title}\n${e.value.sourceUrl}',
+                ),
+              ),
+            ),
+            CheckboxListTile(
+              value: evidenceReviewed,
+              onChanged: saving
+                  ? null
+                  : (v) => setState(() => evidenceReviewed = v ?? false),
+              title: const Text(
+                'I independently reviewed the cited references and claims.',
+              ),
+              subtitle: const Text(
+                'AI is advisory. Human review and final approval are required.',
+              ),
+              controlAffinity: ListTileControlAffinity.leading,
+            ),
+          ],
           const SizedBox(height: 14),
           InfoCard(
             icon: Icons.info_rounded,
             title: 'Current Status',
-            body: CommunitySubmissionStatus.label(
-              submission.status,
-            ),
+            body: CommunitySubmissionStatus.label(submission.status),
           ),
           if (submission.imageUrls.isNotEmpty) ...[
             const SizedBox(height: 18),
@@ -7234,9 +7382,7 @@ class _AdminReviewSubmissionScreenState
                         return const SizedBox(
                           width: 190,
                           height: 150,
-                          child: Center(
-                            child: CircularProgressIndicator(),
-                          ),
+                          child: Center(child: CircularProgressIndicator()),
                         );
                       },
                       errorBuilder: (_, __, ___) {
@@ -7273,14 +7419,15 @@ class _AdminReviewSubmissionScreenState
             controller: feedbackController,
             minLines: 4,
             maxLines: 7,
-            decoration: inputDecoration(
-              label: 'Administrator Feedback',
-              icon: Icons.rate_review_rounded,
-            ).copyWith(
-              alignLabelWithHint: true,
-              hintText:
-                  'Add feedback for the contributor. Feedback is required when rejecting.',
-            ),
+            decoration:
+                inputDecoration(
+                  label: 'Administrator Feedback',
+                  icon: Icons.rate_review_rounded,
+                ).copyWith(
+                  alignLabelWithHint: true,
+                  hintText:
+                      'Add feedback for the contributor. Feedback is required when rejecting.',
+                ),
           ),
           const SizedBox(height: 20),
           Row(
@@ -7289,9 +7436,7 @@ class _AdminReviewSubmissionScreenState
                 child: OutlinedButton.icon(
                   onPressed: saving
                       ? null
-                      : () => _review(
-                            CommunitySubmissionStatus.rejected,
-                          ),
+                      : () => _review(CommunitySubmissionStatus.rejected),
                   icon: const Icon(Icons.cancel_rounded),
                   label: const Text('Reject'),
                 ),
@@ -7301,9 +7446,7 @@ class _AdminReviewSubmissionScreenState
                 child: ElevatedButton.icon(
                   onPressed: saving
                       ? null
-                      : () => _review(
-                            CommunitySubmissionStatus.approved,
-                          ),
+                      : () => _review(CommunitySubmissionStatus.approved),
                   icon: saving
                       ? const SizedBox(
                           width: 18,
@@ -7314,9 +7457,7 @@ class _AdminReviewSubmissionScreenState
                           ),
                         )
                       : const Icon(Icons.check_circle_rounded),
-                  label: Text(
-                    saving ? 'Saving...' : 'Approve',
-                  ),
+                  label: Text(saving ? 'Saving...' : 'Approve'),
                   style: mainButtonStyle(),
                 ),
               ),
@@ -7339,7 +7480,6 @@ class _AdminReviewSubmissionScreenState
     );
   }
 }
-
 
 class LoginSignupScreen extends StatefulWidget {
   const LoginSignupScreen({super.key});
@@ -7419,7 +7559,9 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
 
         final user = credential.user;
         if (user == null) {
-          throw Exception('Account was created but the user could not be loaded.');
+          throw Exception(
+            'Account was created but the user could not be loaded.',
+          );
         }
 
         await _userService.savePublicProfile(
@@ -7429,9 +7571,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           preferredLanguage: selectedLanguageCode,
         );
 
-        await _languageService.savePreferredLanguageCode(
-          selectedLanguageCode,
-        );
+        await _languageService.savePreferredLanguageCode(selectedLanguageCode);
 
         if (!mounted) return;
 
@@ -7512,12 +7652,14 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           role: selectedRole,
           preferredLanguage: selectedLanguageCode,
         );
-        await _languageService.savePreferredLanguageCode(
-          selectedLanguageCode,
-        );
+        await _languageService.savePreferredLanguageCode(selectedLanguageCode);
       }
-    } catch (e) {
+    } on FacebookLinkEmailMismatchException catch (e) {
       showMessage(e.toString());
+    } on FirebaseAuthException catch (e) {
+      showMessage(e.message ?? 'Google login failed. Please try again.');
+    } catch (e) {
+      showMessage(e.toString().replaceFirst('Exception: ', ''));
     }
 
     if (mounted) setState(() => loading = false);
@@ -7538,12 +7680,18 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           role: selectedRole,
           preferredLanguage: selectedLanguageCode,
         );
-        await _languageService.savePreferredLanguageCode(
-          selectedLanguageCode,
-        );
+        await _languageService.savePreferredLanguageCode(selectedLanguageCode);
       }
-    } catch (e) {
+    } on FacebookLinkRequiredException catch (e) {
+      if (e.email.trim().isNotEmpty) {
+        emailController.text = e.email.trim();
+      }
+
       showMessage(e.toString());
+    } on FirebaseAuthException catch (e) {
+      showMessage(e.message ?? 'Facebook login failed. Please try again.');
+    } catch (e) {
+      showMessage(e.toString().replaceFirst('Exception: ', ''));
     }
 
     if (mounted) setState(() => loading = false);
@@ -7576,11 +7724,11 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
   }) {
     return Container(
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: AppColors.surfaceMuted,
         borderRadius: BorderRadius.circular(22),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withOpacity(0.05),
+            color: AppColors.deepBrown.withValues(alpha: 0.05),
             blurRadius: 14,
             offset: const Offset(0, 8),
           ),
@@ -7593,29 +7741,33 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
         style: const TextStyle(
           fontSize: 16,
           fontWeight: FontWeight.w700,
-          color: AppColors.deepBrown,
+          color: AppColors.textPrimary,
         ),
         decoration: InputDecoration(
           hintText: hint,
           hintStyle: const TextStyle(
-            color: Colors.black45,
+            color: AppColors.textMuted,
             fontWeight: FontWeight.w600,
           ),
           prefixIcon: Icon(icon, color: AppColors.brown),
           suffixIcon: suffixIcon,
           filled: true,
-          fillColor: Colors.white,
+          fillColor: AppColors.surfaceMuted,
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 18,
             vertical: 18,
           ),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(22),
-            borderSide: BorderSide.none,
+            borderSide: const BorderSide(color: AppColors.line, width: 1.2),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(22),
+            borderSide: const BorderSide(color: AppColors.line, width: 1.2),
           ),
           focusedBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(22),
-            borderSide: const BorderSide(color: AppColors.gold, width: 1.7),
+            borderSide: const BorderSide(color: AppColors.brown, width: 1.9),
           ),
         ),
       ),
@@ -7633,9 +7785,9 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
       child: OutlinedButton(
         onPressed: onPressed,
         style: OutlinedButton.styleFrom(
-          backgroundColor: Colors.white,
-          foregroundColor: AppColors.brown,
-          side: const BorderSide(color: AppColors.gold, width: 1.4),
+          backgroundColor: AppColors.warmWhite,
+          foregroundColor: AppColors.deepBrown,
+          side: const BorderSide(color: AppColors.line, width: 1.4),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(20),
           ),
@@ -7665,7 +7817,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
   Widget languageSelector() {
     return Container(
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: AppColors.surface,
         borderRadius: BorderRadius.circular(22),
         boxShadow: [
           BoxShadow(
@@ -7686,11 +7838,11 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           ),
           labelText: t('preferredLanguage'),
           labelStyle: const TextStyle(
-            color: Colors.black54,
+            color: AppColors.textMuted,
             fontWeight: FontWeight.w700,
           ),
           filled: true,
-          fillColor: Colors.white,
+          fillColor: AppColors.surface,
           contentPadding: const EdgeInsets.symmetric(
             horizontal: 18,
             vertical: 18,
@@ -7704,22 +7856,23 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
             borderSide: const BorderSide(color: AppColors.gold, width: 1.7),
           ),
         ),
-        items: SystemSettingsService.enabledLanguagesForUi(
-          includeCode: selectedLanguageCode,
-        )
-            .map(
-              (language) => DropdownMenuItem<String>(
-                value: language.code,
-                child: Text(
-                  language.name,
-                  style: const TextStyle(
-                    color: AppColors.deepBrown,
-                    fontWeight: FontWeight.w800,
+        items:
+            SystemSettingsService.enabledLanguagesForUi(
+                  includeCode: selectedLanguageCode,
+                )
+                .map(
+                  (language) => DropdownMenuItem<String>(
+                    value: language.code,
+                    child: Text(
+                      language.name,
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            )
-            .toList(),
+                )
+                .toList(),
         onChanged: loading
             ? null
             : (value) {
@@ -7734,7 +7887,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
   Widget roleSelector() {
     return Container(
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: AppColors.surface,
         borderRadius: BorderRadius.circular(22),
         boxShadow: [
           BoxShadow(
@@ -7748,27 +7901,21 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
         initialValue: selectedRole,
         isExpanded: true,
         decoration: InputDecoration(
-          prefixIcon: const Icon(
-            Icons.badge_rounded,
-            color: AppColors.brown,
-          ),
+          prefixIcon: const Icon(Icons.badge_rounded, color: AppColors.brown),
           labelText: 'Account Type',
           labelStyle: const TextStyle(
-            color: Colors.black54,
+            color: AppColors.textMuted,
             fontWeight: FontWeight.w700,
           ),
           filled: true,
-          fillColor: Colors.white,
+          fillColor: AppColors.surface,
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(22),
             borderSide: BorderSide.none,
           ),
         ),
         items: const [
-          DropdownMenuItem(
-            value: UserRoles.tourist,
-            child: Text('Tourist'),
-          ),
+          DropdownMenuItem(value: UserRoles.tourist, child: Text('Tourist')),
           DropdownMenuItem(
             value: UserRoles.communityContributor,
             child: Text('Community Contributor'),
@@ -7798,14 +7945,20 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
     final size = MediaQuery.of(context).size;
 
     return Scaffold(
-      backgroundColor: AppColors.brown,
+      backgroundColor: AppColors.deepBrown,
       body: SafeArea(
         child: Container(
           width: double.infinity,
           height: double.infinity,
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              colors: [AppColors.deepBrown, AppColors.brown, AppColors.clay],
+              colors: [
+                AppColors.deepBrown,
+                Color(0xFF593322),
+                Color(0xFFB78F66),
+                AppColors.bg,
+              ],
+              stops: [0.0, 0.30, 0.56, 1.0],
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
             ),
@@ -7817,18 +7970,16 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
               const Center(
                 child: Padding(
                   padding: EdgeInsets.only(bottom: 18),
-                  child: HeritageBotLogo(
-                    size: 104,
-                    showName: false,
-                  ),
+                  child: HeritageBotLogo(size: 104, showName: false),
                 ),
               ),
               const Text(
                 'HeritageBot',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w900,
+                  color: AppColors.warmWhite,
+                  fontFamily: 'serif',
+                  fontWeight: FontWeight.w700,
                   fontSize: 38,
                   letterSpacing: 0.2,
                 ),
@@ -7838,7 +7989,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                 t('appSubtitle'),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  color: Colors.white70,
+                  color: AppColors.warmWhite,
                   height: 1.35,
                   fontSize: 15.5,
                   fontWeight: FontWeight.w600,
@@ -7848,12 +7999,13 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
               Container(
                 padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
                 decoration: BoxDecoration(
-                  color: AppColors.bg,
-                  borderRadius: BorderRadius.circular(34),
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(30),
+                  border: Border.all(color: AppColors.line, width: 1.2),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withOpacity(0.18),
-                      blurRadius: 25,
+                      color: AppColors.deepBrown.withValues(alpha: 0.16),
+                      blurRadius: 26,
                       offset: const Offset(0, 14),
                     ),
                   ],
@@ -7866,7 +8018,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                       style: const TextStyle(
                         fontSize: 28,
                         fontWeight: FontWeight.w900,
-                        color: AppColors.deepBrown,
+                        color: AppColors.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 6),
@@ -7874,7 +8026,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                       isSignup ? t('signupPrompt') : t('loginPrompt'),
                       textAlign: TextAlign.center,
                       style: const TextStyle(
-                        color: Colors.black54,
+                        color: AppColors.textMuted,
                         fontWeight: FontWeight.w600,
                         height: 1.3,
                       ),
@@ -7962,9 +8114,14 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                       child: ElevatedButton(
                         onPressed: loading ? null : submitEmail,
                         style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.brown,
-                          foregroundColor: Colors.white,
-                          elevation: 0,
+                          backgroundColor: AppColors.gold,
+                          foregroundColor: AppColors.deepBrown,
+                          disabledBackgroundColor: const Color(0xFFE4CFAE),
+                          disabledForegroundColor: const Color(0xFF6D523C),
+                          elevation: 2,
+                          shadowColor: AppColors.deepBrown.withValues(
+                            alpha: 0.20,
+                          ),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(22),
                           ),
@@ -7997,27 +8154,21 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                     Row(
                       children: [
                         Expanded(
-                          child: Divider(
-                            color: Colors.black.withOpacity(0.14),
-                            thickness: 1,
-                          ),
+                          child: Divider(color: AppColors.line, thickness: 1),
                         ),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
                           child: Text(
                             t('orContinueWith'),
                             style: const TextStyle(
-                              color: Colors.black45,
+                              color: AppColors.textMuted,
                               fontWeight: FontWeight.w700,
                               fontSize: 12.5,
                             ),
                           ),
                         ),
                         Expanded(
-                          child: Divider(
-                            color: Colors.black.withOpacity(0.14),
-                            thickness: 1,
-                          ),
+                          child: Divider(color: AppColors.line, thickness: 1),
                         ),
                       ],
                     ),
@@ -8140,14 +8291,14 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: AppColors.brown,
+      backgroundColor: AppColors.bg,
       body: SafeArea(
         child: Container(
           width: double.infinity,
           height: double.infinity,
           decoration: const BoxDecoration(
             gradient: LinearGradient(
-              colors: [AppColors.deepBrown, AppColors.brown, AppColors.clay],
+              colors: [Color(0xFF0A403A), AppColors.bg, Color(0xFF041E1C)],
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
             ),
@@ -8166,8 +8317,9 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                 'Verify Your Email',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.w900,
+                  color: AppColors.textPrimary,
+                  fontFamily: 'serif',
+                  fontWeight: FontWeight.w700,
                   fontSize: 34,
                 ),
               ),
@@ -8176,7 +8328,7 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                 'A free verification link was sent to\n${widget.email}',
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  color: Colors.white70,
+                  color: AppColors.textMuted,
                   height: 1.4,
                   fontSize: 15,
                   fontWeight: FontWeight.w600,
@@ -8186,8 +8338,9 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
               Container(
                 padding: const EdgeInsets.all(24),
                 decoration: BoxDecoration(
-                  color: AppColors.bg,
-                  borderRadius: BorderRadius.circular(34),
+                  color: AppColors.card,
+                  borderRadius: BorderRadius.circular(30),
+                  border: Border.all(color: AppColors.line),
                   boxShadow: [
                     BoxShadow(
                       color: Colors.black.withOpacity(0.18),
@@ -8215,8 +8368,8 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                           loading ? 'Checking...' : 'I Already Verified',
                         ),
                         style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.brown,
-                          foregroundColor: Colors.white,
+                          backgroundColor: AppColors.gold,
+                          foregroundColor: AppColors.deepBrown,
                           elevation: 0,
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(22),
@@ -8241,7 +8394,7 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                         'Use another account',
                         style: TextStyle(
                           fontWeight: FontWeight.w800,
-                          color: AppColors.brown,
+                          color: AppColors.gold,
                         ),
                       ),
                     ),
@@ -8260,8 +8413,7 @@ class CommunityStoriesScreen extends StatefulWidget {
   const CommunityStoriesScreen({super.key});
 
   @override
-  State<CommunityStoriesScreen> createState() =>
-      _CommunityStoriesScreenState();
+  State<CommunityStoriesScreen> createState() => _CommunityStoriesScreenState();
 }
 
 class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
@@ -8293,9 +8445,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
     super.dispose();
   }
 
-  List<CommunitySubmission> _filtered(
-    List<CommunitySubmission> stories,
-  ) {
+  List<CommunitySubmission> _filtered(List<CommunitySubmission> stories) {
     final query = searchText.trim().toLowerCase();
 
     if (query.isEmpty) {
@@ -8306,7 +8456,9 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
       return story.title.toLowerCase().contains(query) ||
           story.heritagePlaceName.toLowerCase().contains(query) ||
           story.contributorName.toLowerCase().contains(query) ||
-          story.story.toLowerCase().contains(query);
+          StorySourceCodec.contentOnly(
+            story.story,
+          ).toLowerCase().contains(query);
     }).toList();
   }
 
@@ -8314,9 +8466,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) => CommunityStoryDetailScreen(
-          story: story,
-        ),
+        builder: (_) => CommunityStoryDetailScreen(story: story),
       ),
     );
   }
@@ -8325,7 +8475,10 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Community Stories'),
+        title: const HeritagePageTitle(
+          text: 'Community Stories',
+          icon: Icons.groups_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -8363,7 +8516,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                   const SizedBox(height: 10),
                   Text(
                     snapshot.error.toString(),
-                    style: const TextStyle(color: Colors.black54),
+                    style: const TextStyle(color: AppColors.textMuted),
                   ),
                 ],
               );
@@ -8387,23 +8540,24 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                   onChanged: (value) {
                     setState(() => searchText = value);
                   },
-                  decoration: inputDecoration(
-                    label: 'Search Stories',
-                    icon: Icons.search_rounded,
-                  ).copyWith(
-                    hintText:
-                        'Search by title, heritage place, contributor, or story',
-                    suffixIcon: searchText.isEmpty
-                        ? null
-                        : IconButton(
-                            tooltip: 'Clear',
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() => searchText = '');
-                            },
-                            icon: const Icon(Icons.close_rounded),
-                          ),
-                  ),
+                  decoration:
+                      inputDecoration(
+                        label: 'Search Stories',
+                        icon: Icons.search_rounded,
+                      ).copyWith(
+                        hintText:
+                            'Search by title, heritage place, contributor, or story',
+                        suffixIcon: searchText.isEmpty
+                            ? null
+                            : IconButton(
+                                tooltip: 'Clear',
+                                onPressed: () {
+                                  _searchController.clear();
+                                  setState(() => searchText = '');
+                                },
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                      ),
                 ),
                 const SizedBox(height: 18),
                 if (stories.isEmpty)
@@ -8453,7 +8607,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                     child: const Icon(
                                       Icons.broken_image_rounded,
                                       size: 42,
-                                      color: Colors.black38,
+                                      color: AppColors.textMuted,
                                     ),
                                   );
                                 },
@@ -8478,13 +8632,13 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                           style: const TextStyle(
                                             fontSize: 18,
                                             fontWeight: FontWeight.w900,
-                                            color: AppColors.deepBrown,
+                                            color: AppColors.textPrimary,
                                           ),
                                         ),
                                       ),
                                       const Icon(
                                         Icons.chevron_right_rounded,
-                                        color: Colors.black45,
+                                        color: AppColors.textMuted,
                                       ),
                                     ],
                                   ),
@@ -8500,7 +8654,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                   Text(
                                     'Shared by ${story.contributorName}',
                                     style: const TextStyle(
-                                      color: Colors.black54,
+                                      color: AppColors.textMuted,
                                       fontWeight: FontWeight.w600,
                                     ),
                                   ),
@@ -8508,14 +8662,14 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                   Text(
                                     'Approved ${heritageBotTimestamp(story.updatedAtMillis)}',
                                     style: const TextStyle(
-                                      color: Colors.black45,
+                                      color: AppColors.textMuted,
                                       fontSize: 12,
                                       fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                   const SizedBox(height: 10),
                                   Text(
-                                    story.story,
+                                    StorySourceCodec.contentOnly(story.story),
                                     maxLines: 4,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(height: 1.45),
@@ -8562,30 +8716,24 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
 class CommunityStoryDetailScreen extends StatelessWidget {
   final CommunitySubmission story;
 
-  const CommunityStoryDetailScreen({
-    super.key,
-    required this.story,
-  });
+  const CommunityStoryDetailScreen({super.key, required this.story});
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Community Story'),
+        title: const HeritagePageTitle(
+          text: 'Community Story',
+          icon: Icons.groups_rounded,
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
         children: [
-          SectionTitle(
-            title: story.title,
-            subtitle: story.heritagePlaceName,
-          ),
+          SectionTitle(title: story.title, subtitle: story.heritagePlaceName),
           const SizedBox(height: 12),
           Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 12,
-              vertical: 8,
-            ),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             decoration: BoxDecoration(
               color: AppColors.gold.withOpacity(0.18),
               borderRadius: BorderRadius.circular(999),
@@ -8593,11 +8741,7 @@ class CommunityStoryDetailScreen extends StatelessWidget {
             child: const Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  Icons.verified_rounded,
-                  size: 18,
-                  color: AppColors.brown,
-                ),
+                Icon(Icons.verified_rounded, size: 18, color: AppColors.brown),
                 SizedBox(width: 6),
                 Flexible(
                   child: Text(
@@ -8621,7 +8765,8 @@ class CommunityStoryDetailScreen extends StatelessWidget {
           InfoCard(
             icon: Icons.schedule_rounded,
             title: 'Story Timestamp',
-            body: 'Submitted ${heritageBotTimestamp(story.createdAtMillis)}\n'
+            body:
+                'Submitted ${heritageBotTimestamp(story.createdAtMillis)}\n'
                 'Approved/updated ${heritageBotTimestamp(story.updatedAtMillis)}',
           ),
           const SizedBox(height: 12),
@@ -8629,16 +8774,25 @@ class CommunityStoryDetailScreen extends StatelessWidget {
             width: double.infinity,
             padding: const EdgeInsets.all(18),
             decoration: BoxDecoration(
-              color: Colors.white,
+              color: AppColors.card,
               borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: AppColors.line),
             ),
             child: Text(
-              story.story,
+              StorySourceCodec.contentOnly(story.story),
               style: const TextStyle(
                 fontSize: 16,
                 height: 1.6,
-                color: AppColors.deepBrown,
+                color: AppColors.textPrimary,
               ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          InfoCard(
+            icon: Icons.menu_book_rounded,
+            title: 'Contributor-Cited Sources (Not Independently Verified)',
+            body: StorySourceCodec.readable(
+              StorySourceCodec.extract(story.story),
             ),
           ),
           if (story.imageUrls.isNotEmpty) ...[
@@ -8663,19 +8817,14 @@ class CommunityStoryDetailScreen extends StatelessWidget {
 
                       return const SizedBox(
                         height: 220,
-                        child: Center(
-                          child: CircularProgressIndicator(),
-                        ),
+                        child: Center(child: CircularProgressIndicator()),
                       );
                     },
                     errorBuilder: (_, __, ___) {
                       return const SizedBox(
                         height: 220,
                         child: Center(
-                          child: Icon(
-                            Icons.broken_image_rounded,
-                            size: 42,
-                          ),
+                          child: Icon(Icons.broken_image_rounded, size: 42),
                         ),
                       );
                     },
@@ -8712,14 +8861,10 @@ class CommunityStoryDetailScreen extends StatelessWidget {
   }
 }
 
-
 class MainShell extends StatefulWidget {
   final String userRole;
 
-  const MainShell({
-    super.key,
-    this.userRole = UserRoles.tourist,
-  });
+  const MainShell({super.key, this.userRole = UserRoles.tourist});
 
   @override
   State<MainShell> createState() => _MainShellState();
@@ -8728,6 +8873,7 @@ class MainShell extends StatefulWidget {
 class _MainShellState extends State<MainShell> {
   int currentIndex = 0;
   bool _geolocationOpened = false;
+  int _journalRevision = 0;
 
   @override
   Widget build(BuildContext context) {
@@ -8735,19 +8881,18 @@ class _MainShellState extends State<MainShell> {
       valueListenable: LanguageController.current,
       builder: (context, language, _) {
         final code = language.code;
-        final isContributor =
-            widget.userRole == UserRoles.communityContributor;
+        final isContributor = widget.userRole == UserRoles.communityContributor;
 
         final screens = <Widget>[
           const HomeScreen(),
           _geolocationOpened
-              ? const GeolocationScreen()
+              ? GeolocationScreen(isActive: currentIndex == 1)
               : const SizedBox.shrink(),
           const CommunityStoriesScreen(),
           if (isContributor)
             const ContributorDashboardScreen()
           else
-            const MyJournalScreen(),
+            MyJournalScreen(key: ValueKey(_journalRevision)),
           const ProfileScreen(),
         ];
 
@@ -8785,21 +8930,41 @@ class _MainShellState extends State<MainShell> {
         }
 
         return Scaffold(
-          body: IndexedStack(
-            index: currentIndex,
-            children: screens,
-          ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: currentIndex,
-            onDestinationSelected: (index) {
-              setState(() {
-                currentIndex = index;
-                if (index == 1) {
-                  _geolocationOpened = true;
-                }
-              });
-            },
-            destinations: destinations,
+          extendBody: false,
+          body: IndexedStack(index: currentIndex, children: screens),
+          bottomNavigationBar: SafeArea(
+            minimum: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(26),
+                boxShadow: [
+                  BoxShadow(
+                    color: AppColors.deepBrown.withValues(alpha: 0.12),
+                    blurRadius: 28,
+                    offset: const Offset(0, 12),
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(26),
+                child: NavigationBar(
+                  selectedIndex: currentIndex,
+                  onDestinationSelected: (index) {
+                    setState(() {
+                      currentIndex = index;
+                      if (index == 1) {
+                        _geolocationOpened = true;
+                      }
+                      // Requery Firestore whenever tourists reopen My Journal.
+                      if (!isContributor && index == 3) {
+                        _journalRevision++;
+                      }
+                    });
+                  },
+                  destinations: destinations,
+                ),
+              ),
+            ),
           ),
         );
       },
@@ -8819,9 +8984,9 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
   final TextEditingController _searchController = TextEditingController();
   final HeritageDiscoveryService _discoveryService =
       const HeritageDiscoveryService(
-    geminiApiKey: geminiApiKey,
-    geminiModel: geminiModel,
-  );
+        geminiApiKey: geminiApiKey,
+        geminiModel: geminiModel,
+      );
 
   HeritageDiscoveryResult? _discoveryResult;
   bool _searching = false;
@@ -8858,8 +9023,11 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
         final insertion = current[j - 1] + 1;
         final substitution = previous[j - 1] + substitutionCost;
 
-        current[j] = [deletion, insertion, substitution]
-            .reduce((left, right) => left < right ? left : right);
+        current[j] = [
+          deletion,
+          insertion,
+          substitution,
+        ].reduce((left, right) => left < right ? left : right);
       }
 
       previous = current;
@@ -8879,7 +9047,10 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
     if (name.startsWith(query)) return 110;
     if (name.contains(query)) return 100;
 
-    final queryWords = query.split(' ').where((word) => word.isNotEmpty).toList();
+    final queryWords = query
+        .split(' ')
+        .where((word) => word.isNotEmpty)
+        .toList();
     final nameWords = name.split(' ').where((word) => word.isNotEmpty).toList();
 
     if (queryWords.isNotEmpty &&
@@ -8918,20 +9089,16 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
   }
 
   List<HeritagePlace> _registeredSuggestions(String rawQuery) {
-    final scored = heritagePlaces
-        .map(
-          (site) => MapEntry(
-            site,
-            _registeredSiteScore(site, rawQuery),
-          ),
-        )
-        .where((entry) => entry.value > 0)
-        .toList()
-      ..sort((a, b) {
-        final byScore = b.value.compareTo(a.value);
-        if (byScore != 0) return byScore;
-        return a.key.name.toLowerCase().compareTo(b.key.name.toLowerCase());
-      });
+    final scored =
+        heritagePlaces
+            .map((site) => MapEntry(site, _registeredSiteScore(site, rawQuery)))
+            .where((entry) => entry.value > 0)
+            .toList()
+          ..sort((a, b) {
+            final byScore = b.value.compareTo(a.value);
+            if (byScore != 0) return byScore;
+            return a.key.name.toLowerCase().compareTo(b.key.name.toLowerCase());
+          });
 
     return scored.take(5).map((entry) => entry.key).toList();
   }
@@ -8944,9 +9111,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
 
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => HeritageSiteDetailScreen(site: site),
-      ),
+      MaterialPageRoute(builder: (_) => HeritageSiteDetailScreen(site: site)),
     );
   }
 
@@ -9008,7 +9173,10 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Explore Heritage'),
+        title: const HeritagePageTitle(
+          text: 'Explore Heritage',
+          icon: Icons.travel_explore_rounded,
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
@@ -9024,25 +9192,26 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
             autofocus: false,
             textInputAction: TextInputAction.search,
             onSubmitted: (_) => _searchLocation(),
-            decoration: inputDecoration(
-              label: 'Search heritage or location',
-              icon: Icons.travel_explore_rounded,
-            ).copyWith(
-              hintText: 'Type a site name or location',
-              suffixIcon: _searchController.text.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: 'Clear',
-                      onPressed: () {
-                        _searchController.clear();
-                        setState(() {
-                          _discoveryResult = null;
-                          _errorMessage = null;
-                        });
-                      },
-                      icon: const Icon(Icons.close_rounded),
-                    ),
-            ),
+            decoration:
+                inputDecoration(
+                  label: 'Search heritage or location',
+                  icon: Icons.travel_explore_rounded,
+                ).copyWith(
+                  hintText: 'Type a site name or location',
+                  suffixIcon: _searchController.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Clear',
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() {
+                              _discoveryResult = null;
+                              _errorMessage = null;
+                            });
+                          },
+                          icon: const Icon(Icons.close_rounded),
+                        ),
+                ),
             onChanged: (_) {
               setState(() {
                 _discoveryResult = null;
@@ -9071,7 +9240,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                           'Matching Heritage Sites',
                           style: TextStyle(
                             fontWeight: FontWeight.w900,
-                            color: AppColors.deepBrown,
+                            color: AppColors.textPrimary,
                           ),
                         ),
                       ],
@@ -9088,9 +9257,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                       ),
                       title: Text(
                         site.name,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w800,
-                        ),
+                        style: const TextStyle(fontWeight: FontWeight.w800),
                       ),
                       subtitle: Text(site.location),
                       trailing: const Icon(Icons.north_east_rounded, size: 18),
@@ -9143,12 +9310,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
               body: _errorMessage!,
             )
           else if (result == null && !_searching && typedQuery.isEmpty)
-            const InfoCard(
-              icon: Icons.search_rounded,
-              title: 'Start Typing',
-              body:
-                  'Typing part of a registered heritage-site name immediately shows matching sites. For other places, type the location or place name and use AI heritage search.',
-            ),
+            const SizedBox.shrink(),
           if (result != null) ...[
             Card(
               child: Padding(
@@ -9172,7 +9334,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                                 'Search Area',
                                 style: TextStyle(
                                   fontWeight: FontWeight.w900,
-                                  color: AppColors.deepBrown,
+                                  color: AppColors.textPrimary,
                                 ),
                               ),
                               const SizedBox(height: 4),
@@ -9227,10 +9389,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
   final DiscoveredHeritagePlace place;
   final VoidCallback onTap;
 
-  const _DynamicHeritageSearchCard({
-    required this.place,
-    required this.onTap,
-  });
+  const _DynamicHeritageSearchCard({required this.place, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -9262,7 +9421,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                       place.name,
                       style: const TextStyle(
                         fontWeight: FontWeight.w900,
-                        color: AppColors.deepBrown,
+                        color: AppColors.textPrimary,
                         fontSize: 17,
                       ),
                     ),
@@ -9282,7 +9441,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                         const Icon(
                           Icons.source_rounded,
                           size: 16,
-                          color: Colors.black54,
+                          color: AppColors.textMuted,
                         ),
                         const SizedBox(width: 5),
                         Expanded(
@@ -9292,7 +9451,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                                 : 'External source: OpenStreetMap',
                             style: const TextStyle(
                               fontSize: 12,
-                              color: Colors.black54,
+                              color: AppColors.textMuted,
                             ),
                           ),
                         ),
@@ -9332,9 +9491,9 @@ class _DiscoveredHeritageDetailScreenState
     extends State<DiscoveredHeritageDetailScreen> {
   final HeritageDiscoveryService _discoveryService =
       const HeritageDiscoveryService(
-    geminiApiKey: geminiApiKey,
-    geminiModel: geminiModel,
-  );
+        geminiApiKey: geminiApiKey,
+        geminiModel: geminiModel,
+      );
 
   bool _loading = true;
   String? _guide;
@@ -9356,8 +9515,7 @@ class _DiscoveredHeritageDetailScreenState
       final guide = await _discoveryService.generateAiGuide(
         place: widget.place,
         searchedArea: widget.searchedArea,
-        languageInstruction:
-            LanguageController.current.value.storyInstruction,
+        languageInstruction: LanguageController.current.value.storyInstruction,
       );
       if (!mounted) return;
       setState(() => _guide = guide);
@@ -9377,7 +9535,10 @@ class _DiscoveredHeritageDetailScreenState
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('AI Heritage Guide'),
+        title: const HeritagePageTitle(
+          text: 'AI Heritage Guide',
+          icon: Icons.auto_stories_rounded,
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
@@ -9387,7 +9548,7 @@ class _DiscoveredHeritageDetailScreenState
             style: const TextStyle(
               fontSize: 28,
               fontWeight: FontWeight.w900,
-              color: AppColors.deepBrown,
+              color: AppColors.textPrimary,
             ),
           ),
           const SizedBox(height: 6),
@@ -9443,7 +9604,7 @@ class _DiscoveredHeritageDetailScreenState
                         'HeritageBot AI Explanation',
                         style: TextStyle(
                           fontWeight: FontWeight.w900,
-                          color: AppColors.deepBrown,
+                          color: AppColors.textPrimary,
                           fontSize: 18,
                         ),
                       ),
@@ -9479,10 +9640,7 @@ class _DiscoveredHeritageDetailScreenState
                   else
                     SelectableText(
                       _guide ?? 'No explanation is available for this result.',
-                      style: const TextStyle(
-                        fontSize: 16,
-                        height: 1.5,
-                      ),
+                      style: const TextStyle(fontSize: 16, height: 1.5),
                     ),
                 ],
               ),
@@ -9499,7 +9657,7 @@ class _DiscoveredHeritageDetailScreenState
                     'Retrieved Source Information',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                       fontSize: 18,
                     ),
                   ),
@@ -9556,8 +9714,7 @@ class InAppNavigationScreen extends StatefulWidget {
   });
 
   @override
-  State<InAppNavigationScreen> createState() =>
-      _InAppNavigationScreenState();
+  State<InAppNavigationScreen> createState() => _InAppNavigationScreenState();
 }
 
 class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
@@ -9636,10 +9793,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
     }
   }
 
-  Future<void> _loadRoute(
-    Position position, {
-    bool silent = false,
-  }) async {
+  Future<void> _loadRoute(Position position, {bool silent = false}) async {
     if (_loadingRoute) return;
 
     setState(() {
@@ -9727,8 +9881,9 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
       position.longitude,
     );
 
-    final secondsSinceRoute =
-        DateTime.now().difference(previousRequest).inSeconds;
+    final secondsSinceRoute = DateTime.now()
+        .difference(previousRequest)
+        .inSeconds;
 
     if (movedMeters >= 60 && secondsSinceRoute >= 20) {
       await _loadRoute(position, silent: true);
@@ -9812,10 +9967,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
     if (position == null) return;
 
     try {
-      _mapController.move(
-        LatLng(position.latitude, position.longitude),
-        17,
-      );
+      _mapController.move(LatLng(position.latitude, position.longitude), 17);
     } catch (_) {}
   }
 
@@ -9876,16 +10028,13 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
               children: [
                 const Row(
                   children: [
-                    Icon(
-                      Icons.flag_circle_rounded,
-                      color: AppColors.brown,
-                    ),
+                    Icon(Icons.flag_circle_rounded, color: AppColors.brown),
                     SizedBox(width: 8),
                     Text(
                       'Heritage Site Reached',
                       style: TextStyle(
                         fontWeight: FontWeight.w900,
-                        color: AppColors.deepBrown,
+                        color: AppColors.textPrimary,
                         fontSize: 18,
                       ),
                     ),
@@ -9897,7 +10046,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                   style: const TextStyle(
                     fontSize: 25,
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 5),
@@ -9932,9 +10081,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                     );
                   },
                   icon: const Icon(Icons.add_rounded),
-                  label: Text(
-                    appText(preferredLanguage.code, 'addMemoryHere'),
-                  ),
+                  label: Text(appText(preferredLanguage.code, 'addMemoryHere')),
                   style: mainButtonStyle(),
                 ),
               ],
@@ -9960,7 +10107,10 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Heritage Navigation'),
+        title: const HeritagePageTitle(
+          text: 'Heritage Navigation',
+          icon: Icons.navigation_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Fit Route',
@@ -9984,10 +10134,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
               children: [
                 FlutterMap(
                   mapController: _mapController,
-                  options: MapOptions(
-                    initialCenter: center,
-                    initialZoom: 16,
-                  ),
+                  options: MapOptions(initialCenter: center, initialZoom: 16),
                   children: [
                     TileLayer(
                       urlTemplate:
@@ -10076,9 +10223,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
               width: double.infinity,
               decoration: const BoxDecoration(
                 color: AppColors.bg,
-                borderRadius: BorderRadius.vertical(
-                  top: Radius.circular(24),
-                ),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
               ),
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
@@ -10088,7 +10233,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                     style: const TextStyle(
                       fontSize: 22,
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -10166,7 +10311,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                                     'Current Direction',
                                     style: TextStyle(
                                       fontWeight: FontWeight.w900,
-                                      color: AppColors.deepBrown,
+                                      color: AppColors.textPrimary,
                                     ),
                                   ),
                                   const SizedBox(height: 4),
@@ -10189,51 +10334,47 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                       style: TextStyle(
                         fontSize: 17,
                         fontWeight: FontWeight.w900,
-                        color: AppColors.deepBrown,
+                        color: AppColors.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 8),
-                    ...route.steps.asMap().entries.map(
-                      (entry) {
-                        final step = entry.value;
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          leading: CircleAvatar(
-                            radius: 14,
-                            backgroundColor: AppColors.gold.withValues(
-                              alpha: 0.28,
-                            ),
-                            child: Text(
-                              '${entry.key + 1}',
-                              style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w900,
-                                color: AppColors.deepBrown,
-                              ),
-                            ),
+                    ...route.steps.asMap().entries.map((entry) {
+                      final step = entry.value;
+                      return ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: CircleAvatar(
+                          radius: 14,
+                          backgroundColor: AppColors.gold.withValues(
+                            alpha: 0.28,
                           ),
-                          title: Text(
-                            step.instruction,
+                          child: Text(
+                            '${entry.key + 1}',
                             style: const TextStyle(
-                              fontWeight: FontWeight.w700,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w900,
+                              color: AppColors.textPrimary,
                             ),
                           ),
-                          subtitle: step.distanceKm <= 0
-                              ? null
-                              : Text(
-                                  '${step.distanceKm.toStringAsFixed(2)} km • ${_formatDuration(step.timeSeconds)}',
-                                ),
-                        );
-                      },
-                    ),
+                        ),
+                        title: Text(
+                          step.instruction,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: step.distanceKm <= 0
+                            ? null
+                            : Text(
+                                '${step.distanceKm.toStringAsFixed(2)} km • ${_formatDuration(step.timeSeconds)}',
+                              ),
+                      );
+                    }),
                   ],
                   const SizedBox(height: 10),
                   const Text(
                     'Route guidance uses OpenStreetMap routing data inside HeritageBot. GPS accuracy and route availability depend on the device, internet connection, and available map data.',
                     style: TextStyle(
                       fontSize: 11,
-                      color: Colors.black54,
+                      color: AppColors.textMuted,
                       height: 1.4,
                     ),
                   ),
@@ -10247,50 +10388,137 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
   }
 }
 
-
 class _HeritageSearchCard extends StatelessWidget {
   final HeritagePlace site;
   final VoidCallback onTap;
 
-  const _HeritageSearchCard({
-    required this.site,
-    required this.onTap,
-  });
+  const _HeritageSearchCard({required this.site, required this.onTap});
+
+  Future<String?> _thumbnailUrl() async {
+    if (site.imageUrls.isNotEmpty) {
+      return site.imageUrls.first;
+    }
+
+    try {
+      final urls = await PlaceImageService().getPlaceImageUrls(site, limit: 1);
+      return urls.isEmpty ? null : urls.first;
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    return Card(
+    return Container(
       margin: const EdgeInsets.only(bottom: 12),
-      child: ListTile(
-        contentPadding: const EdgeInsets.symmetric(
-          horizontal: 16,
-          vertical: 10,
-        ),
-        leading: CircleAvatar(
-          backgroundColor: AppColors.gold.withOpacity(0.28),
-          child: Icon(
-            site.isTesting
-                ? Icons.science_rounded
-                : Icons.account_balance_rounded,
-            color: AppColors.brown,
-          ),
-        ),
-        title: Text(
-          site.name,
-          style: const TextStyle(
-            fontWeight: FontWeight.w900,
-            color: AppColors.deepBrown,
-          ),
-        ),
-        subtitle: Padding(
-          padding: const EdgeInsets.only(top: 5),
-          child: Text(
-            site.isTesting ? '${site.location}\nTEST SITE' : site.location,
-          ),
-        ),
-        isThreeLine: site.isTesting,
-        trailing: const Icon(Icons.chevron_right_rounded),
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: AppColors.card,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(color: AppColors.line),
+      ),
+      child: InkWell(
         onTap: onTap,
+        child: Row(
+          children: [
+            FutureBuilder<String?>(
+              future: _thumbnailUrl(),
+              builder: (context, snapshot) {
+                final url = snapshot.data;
+
+                return SizedBox(
+                  width: 112,
+                  height: 104,
+                  child: url != null
+                      ? Image.network(
+                          url,
+                          fit: BoxFit.cover,
+                          filterQuality: FilterQuality.medium,
+                          errorBuilder: (_, __, ___) =>
+                              _heritageThumbnailFallback(),
+                        )
+                      : _heritageThumbnailFallback(),
+                );
+              },
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(15, 14, 12, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      site.name,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w900,
+                        color: AppColors.textPrimary,
+                        fontSize: 16,
+                        height: 1.15,
+                      ),
+                    ),
+                    const SizedBox(height: 7),
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.location_on_rounded,
+                          size: 15,
+                          color: AppColors.gold,
+                        ),
+                        const SizedBox(width: 5),
+                        Expanded(
+                          child: Text(
+                            site.location,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppColors.textMuted,
+                              fontSize: 12.5,
+                              height: 1.3,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (site.isTesting) ...[
+                      const SizedBox(height: 7),
+                      const Text(
+                        'TEST SITE',
+                        style: TextStyle(
+                          color: AppColors.gold,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 0.8,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const Padding(
+              padding: EdgeInsets.only(right: 12),
+              child: Icon(
+                Icons.arrow_forward_ios_rounded,
+                size: 16,
+                color: AppColors.gold,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _heritageThumbnailFallback() {
+    return Container(
+      color: AppColors.surface,
+      alignment: Alignment.center,
+      child: Icon(
+        site.isTesting ? Icons.science_rounded : Icons.photo_rounded,
+        color: AppColors.gold,
+        size: 34,
       ),
     );
   }
@@ -10299,24 +10527,21 @@ class _HeritageSearchCard extends StatelessWidget {
 class HeritageSiteDetailScreen extends StatefulWidget {
   final HeritagePlace site;
 
-  const HeritageSiteDetailScreen({
-    super.key,
-    required this.site,
-  });
+  const HeritageSiteDetailScreen({super.key, required this.site});
 
   @override
   State<HeritageSiteDetailScreen> createState() =>
       _HeritageSiteDetailScreenState();
 }
 
-class _HeritageSiteDetailScreenState
-    extends State<HeritageSiteDetailScreen> {
+class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
   final BookmarkService _bookmarkService = BookmarkService();
   final UsageAnalyticsService _usageAnalyticsService = UsageAnalyticsService();
 
   bool loadingBookmark = true;
   bool savingBookmark = false;
   bool bookmarked = false;
+  String? _resolvedHeroImage;
 
   HeritagePlace get site => widget.site;
 
@@ -10324,7 +10549,26 @@ class _HeritageSiteDetailScreenState
   void initState() {
     super.initState();
     _loadBookmark();
+    unawaited(_loadHeroImage());
     unawaited(_usageAnalyticsService.trackSiteView(site));
+  }
+
+  Future<void> _loadHeroImage() async {
+    if (site.imageUrls.isNotEmpty) {
+      _resolvedHeroImage = site.imageUrls.first;
+      return;
+    }
+
+    try {
+      final urls = await PlaceImageService().getPlaceImageUrls(site, limit: 1);
+      if (!mounted || urls.isEmpty) return;
+
+      setState(() {
+        _resolvedHeroImage = urls.first;
+      });
+    } catch (_) {
+      // Keep the minimal heritage fallback if a verified image is unavailable.
+    }
   }
 
   Future<void> _loadBookmark() async {
@@ -10377,9 +10621,7 @@ class _HeritageSiteDetailScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            e.toString().replaceFirst('Exception: ', ''),
-          ),
+          content: Text(e.toString().replaceFirst('Exception: ', '')),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -10392,20 +10634,18 @@ class _HeritageSiteDetailScreenState
 
   Widget _typeBadge() {
     return Container(
-      padding: const EdgeInsets.symmetric(
-        horizontal: 11,
-        vertical: 6,
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
       decoration: BoxDecoration(
-        color: AppColors.gold.withOpacity(0.20),
+        color: AppColors.gold.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: AppColors.gold.withValues(alpha: 0.30)),
       ),
       child: Text(
         site.isTesting ? 'TEST SITE' : 'OFFICIAL SITE',
         style: const TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w900,
-          color: AppColors.brown,
+          color: AppColors.gold,
         ),
       ),
     );
@@ -10414,23 +10654,32 @@ class _HeritageSiteDetailScreenState
   @override
   Widget build(BuildContext context) {
     final videoAsset = site.videoAsset?.trim() ?? '';
+    final heroImage = site.imageUrls.isNotEmpty
+        ? site.imageUrls.first
+        : _resolvedHeroImage;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(site.name),
+        title: const Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            HeritageBotLogo(size: 32, showName: false),
+            SizedBox(width: 9),
+            Text('HeritageBot'),
+          ],
+        ),
         actions: [
           IconButton(
             tooltip: bookmarked ? 'Remove Bookmark' : 'Add Bookmark',
-            onPressed:
-                loadingBookmark || savingBookmark ? null : _toggleBookmark,
+            onPressed: loadingBookmark || savingBookmark
+                ? null
+                : _toggleBookmark,
             icon: savingBookmark
                 ? const SizedBox(
                     width: 20,
                     height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
+                    child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : Icon(
                     bookmarked
@@ -10438,161 +10687,282 @@ class _HeritageSiteDetailScreenState
                         : Icons.bookmark_border_rounded,
                   ),
           ),
+          const SizedBox(width: 6),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: SectionTitle(
-                  title: site.name,
-                  subtitle: site.location,
+      body: HeritageScreenBackground(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 40),
+          children: [
+            Container(
+              height: 286,
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(28),
+                border: Border.all(
+                  color: AppColors.gold.withValues(alpha: 0.28),
                 ),
-              ),
-              const SizedBox(width: 10),
-              _typeBadge(),
-            ],
-          ),
-          const SizedBox(height: 14),
-          InfoCard(
-            icon: Icons.place_rounded,
-            title: 'Location',
-            body:
-                '${site.location}\nLatitude: ${site.lat.toStringAsFixed(5)}\nLongitude: ${site.lng.toStringAsFixed(5)}\nNarrative trigger range: ${site.detectionRadiusMeters.toStringAsFixed(0)} meters',
-          ),
-          const SizedBox(height: 10),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: () {
-                unawaited(_usageAnalyticsService.trackNavigationStart(site));
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => InAppNavigationScreen(
-                      destinationName: site.name,
-                      destinationLocation: site.location,
-                      destinationLat: site.lat,
-                      destinationLng: site.lng,
-                      registeredSite: site,
-                    ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.28),
+                    blurRadius: 28,
+                    offset: const Offset(0, 14),
                   ),
-                );
-              },
-              icon: const Icon(Icons.directions_walk_rounded),
-              label: const Text('Navigate Inside HeritageBot'),
-              style: mainButtonStyle(),
-            ),
-          ),
-          const SizedBox(height: 10),
-          InfoCard(
-            icon: Icons.history_edu_rounded,
-            title: 'Historical Information',
-            body: site.historicalFacts,
-          ),
-          const SizedBox(height: 10),
-          InfoCard(
-            icon: Icons.school_rounded,
-            title: 'What You Can Learn',
-            body: heritageLearningTakeaway(site),
-          ),
-          const SizedBox(height: 10),
-          InfoCard(
-            icon: Icons.explore_rounded,
-            title: 'Why Visit This Place',
-            body: heritageVisitReason(site),
-          ),
-          if (site.imageUrls.isNotEmpty) ...[
-            const SizedBox(height: 18),
-            const SectionTitle(
-              title: 'Heritage Photos',
-              subtitle:
-                  'Administrator-managed photos related to this heritage site.',
-            ),
-            const SizedBox(height: 10),
-            SizedBox(
-              height: 190,
-              child: ListView.separated(
-                scrollDirection: Axis.horizontal,
-                itemCount: site.imageUrls.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 10),
-                itemBuilder: (context, index) {
-                  return ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: Image.network(
-                      site.imageUrls[index],
-                      width: 250,
-                      height: 190,
+                ],
+              ),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (heroImage != null)
+                    Image.network(
+                      heroImage,
                       fit: BoxFit.cover,
                       errorBuilder: (context, error, stackTrace) {
-                        return Container(
-                          width: 250,
-                          height: 190,
-                          alignment: Alignment.center,
-                          color: Colors.black12,
-                          child: const Icon(
-                            Icons.broken_image_rounded,
+                        return const DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [AppColors.surfaceRaised, AppColors.bg],
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                            ),
+                          ),
+                          child: Center(
+                            child: Icon(
+                              Icons.photo_rounded,
+                              color: AppColors.gold,
+                              size: 72,
+                            ),
                           ),
                         );
                       },
+                    )
+                  else
+                    const DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [AppColors.surfaceRaised, AppColors.bg],
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                        ),
+                      ),
+                      child: Center(
+                        child: Icon(
+                          Icons.photo_rounded,
+                          color: AppColors.gold,
+                          size: 72,
+                        ),
+                      ),
                     ),
-                  );
-                },
+                  const DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          Color(0x10000000),
+                          Color(0x33000000),
+                          Color(0xE6071F1D),
+                        ],
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    left: 18,
+                    right: 18,
+                    bottom: 18,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                site.name,
+                                style: const TextStyle(
+                                  color: AppColors.textPrimary,
+                                  fontSize: 26,
+                                  height: 1.08,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: -0.5,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            _typeBadge(),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.location_on_rounded,
+                              size: 17,
+                              color: AppColors.gold,
+                            ),
+                            const SizedBox(width: 5),
+                            Expanded(
+                              child: Text(
+                                site.location,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: AppColors.textMuted,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
-          ],
-          const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed:
-                  loadingBookmark || savingBookmark ? null : _toggleBookmark,
-              icon: Icon(
-                bookmarked
-                    ? Icons.bookmark_remove_rounded
-                    : Icons.bookmark_add_rounded,
-              ),
-              label: Text(
-                bookmarked ? 'Remove Bookmark' : 'Bookmark Heritage Site',
-              ),
-              style: mainButtonStyle(),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: () {
+                      unawaited(
+                        _usageAnalyticsService.trackNavigationStart(site),
+                      );
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => InAppNavigationScreen(
+                            destinationName: site.name,
+                            destinationLocation: site.location,
+                            destinationLat: site.lat,
+                            destinationLng: site.lng,
+                            registeredSite: site,
+                          ),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.navigation_rounded),
+                    label: const Text('Navigate'),
+                    style: mainButtonStyle(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: loadingBookmark || savingBookmark
+                        ? null
+                        : _toggleBookmark,
+                    icon: Icon(
+                      bookmarked
+                          ? Icons.bookmark_remove_rounded
+                          : Icons.bookmark_add_rounded,
+                    ),
+                    label: Text(bookmarked ? 'Saved' : 'Save'),
+                  ),
+                ),
+              ],
             ),
-          ),
-          if (videoAsset.isNotEmpty) ...[
-            const SizedBox(height: 22),
-            const SectionTitle(
-              title: 'Heritage Video',
-              subtitle:
-                  'Watch the media currently attached to this heritage site.',
-            ),
-            const SizedBox(height: 10),
-            if (videoAsset.startsWith('http'))
-              LocalJournalVideoPlayer(
-                filePath: videoAsset,
-                title: site.videoTitle.isEmpty
-                    ? '${site.name} Video'
-                    : site.videoTitle,
-              )
-            else
-              HeritageVideoPlayer(
-                title: site.videoTitle.isEmpty
-                    ? '${site.name} Video'
-                    : site.videoTitle,
-                assetPath: videoAsset,
-              ),
-          ],
-          if (site.wikipediaTitle.trim().isNotEmpty) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 20),
             InfoCard(
-              icon: Icons.menu_book_rounded,
-              title: 'Reference Title',
-              body: site.wikipediaTitle,
+              icon: Icons.place_rounded,
+              title: 'Location & Geofence',
+              body:
+                  '${site.location}\nLatitude: ${site.lat.toStringAsFixed(5)}\nLongitude: ${site.lng.toStringAsFixed(5)}\nNarrative trigger range: ${site.detectionRadiusMeters.toStringAsFixed(0)} meters',
             ),
+            InfoCard(
+              icon: Icons.history_edu_rounded,
+              title: 'Historical Information',
+              body: site.historicalFacts,
+            ),
+            InfoCard(
+              icon: Icons.school_rounded,
+              title: 'What You Can Learn',
+              body: heritageLearningTakeaway(site),
+            ),
+            InfoCard(
+              icon: Icons.explore_rounded,
+              title: 'Why Visit This Place',
+              body: heritageVisitReason(site),
+            ),
+            if (site.imageUrls.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              const SectionTitle(
+                title: 'Heritage Photos',
+                subtitle:
+                    'Administrator-managed photos related to this heritage site.',
+              ),
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 190,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: site.imageUrls.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 10),
+                  itemBuilder: (context, index) {
+                    return Container(
+                      width: 250,
+                      clipBehavior: Clip.antiAlias,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: AppColors.line),
+                      ),
+                      child: Image.network(
+                        site.imageUrls[index],
+                        width: 250,
+                        height: 190,
+                        fit: BoxFit.cover,
+                        errorBuilder: (context, error, stackTrace) {
+                          return Container(
+                            width: 250,
+                            height: 190,
+                            alignment: Alignment.center,
+                            color: AppColors.surfaceMuted,
+                            child: const Icon(
+                              Icons.broken_image_rounded,
+                              color: AppColors.textMuted,
+                            ),
+                          );
+                        },
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+            if (videoAsset.isNotEmpty) ...[
+              const SizedBox(height: 22),
+              const SectionTitle(
+                title: 'Heritage Video',
+                subtitle:
+                    'Watch the media currently attached to this heritage site.',
+              ),
+              const SizedBox(height: 12),
+              if (videoAsset.startsWith('http'))
+                LocalJournalVideoPlayer(
+                  filePath: videoAsset,
+                  title: site.videoTitle.isEmpty
+                      ? '${site.name} Video'
+                      : site.videoTitle,
+                )
+              else
+                HeritageVideoPlayer(
+                  title: site.videoTitle.isEmpty
+                      ? '${site.name} Video'
+                      : site.videoTitle,
+                  assetPath: videoAsset,
+                ),
+            ],
+            if (site.wikipediaTitle.trim().isNotEmpty) ...[
+              const SizedBox(height: 14),
+              InfoCard(
+                icon: Icons.menu_book_rounded,
+                title: 'Reference Title',
+                body: site.wikipediaTitle,
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -10602,8 +10972,7 @@ class BookmarkedSitesScreen extends StatefulWidget {
   const BookmarkedSitesScreen({super.key});
 
   @override
-  State<BookmarkedSitesScreen> createState() =>
-      _BookmarkedSitesScreenState();
+  State<BookmarkedSitesScreen> createState() => _BookmarkedSitesScreenState();
 }
 
 class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
@@ -10629,9 +10998,7 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
   Future<void> _openSite(HeritagePlace site) async {
     await Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => HeritageSiteDetailScreen(site: site),
-      ),
+      MaterialPageRoute(builder: (_) => HeritageSiteDetailScreen(site: site)),
     );
 
     if (mounted) {
@@ -10643,7 +11010,10 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Bookmarked Sites'),
+        title: const HeritagePageTitle(
+          text: 'Bookmarked Sites',
+          icon: Icons.bookmarks_rounded,
+        ),
         actions: [
           IconButton(
             tooltip: 'Refresh',
@@ -10681,7 +11051,7 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
                   const SizedBox(height: 10),
                   Text(
                     snapshot.error.toString(),
-                    style: const TextStyle(color: Colors.black54),
+                    style: const TextStyle(color: AppColors.textMuted),
                   ),
                 ],
               );
@@ -10689,16 +11059,14 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
 
             final ids = snapshot.data ?? <String>{};
 
-            final sites = heritagePlaces
-                .where(
-                  (site) => ids.contains(site.id) && site.isActive,
-                )
-                .toList()
-              ..sort(
-                (a, b) => a.name.toLowerCase().compareTo(
-                      b.name.toLowerCase(),
-                    ),
-              );
+            final sites =
+                heritagePlaces
+                    .where((site) => ids.contains(site.id) && site.isActive)
+                    .toList()
+                  ..sort(
+                    (a, b) =>
+                        a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+                  );
 
             final unavailableCount = ids.length - sites.length;
 
@@ -10706,11 +11074,7 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
               children: [
-                const SectionTitle(
-                  title: 'Saved Heritage Sites',
-                  subtitle:
-                      'Bookmarks are saved to your HeritageBot account in Cloud Firestore.',
-                ),
+                const SectionTitle(title: 'Saved Heritage Sites'),
                 const SizedBox(height: 16),
                 if (sites.isEmpty)
                   const InfoCard(
@@ -10744,7 +11108,6 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
   }
 }
 
-
 class HomeScreen extends StatelessWidget {
   const HomeScreen({super.key});
 
@@ -10756,28 +11119,37 @@ class HomeScreen extends StatelessWidget {
         final code = language.code;
 
         return Scaffold(
-          appBar: AppBar(title: const Text('HeritageBot')),
-          body: ListView(
-            padding: const EdgeInsets.all(18),
-            children: [
-              Card(
-                child: ListTile(
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 8,
-                  ),
-                  leading: const Icon(
-                    Icons.search_rounded,
-                    color: AppColors.brown,
-                  ),
-                  title: const Text(
-                    'Explore Heritage by Location',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
-                    ),
-                  ),
-                  trailing: const Icon(Icons.chevron_right_rounded),
+          appBar: AppBar(
+            title: const Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                HeritageBotLogo(size: 32, showName: false),
+                SizedBox(width: 11),
+                Text('HeritageBot'),
+              ],
+            ),
+          ),
+          body: HeritageScreenBackground(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 36),
+              children: [
+                HeritageHomeHero(
+                  title: appText(code, 'welcomeHome'),
+                  description: appText(code, 'homeIntro'),
+                ),
+                const SizedBox(height: 18),
+                const SectionTitle(
+                  title: 'Explore Cebu Heritage',
+                  subtitle:
+                      'Discover registered heritage sites, nearby locations, and detailed cultural information.',
+                ),
+                const SizedBox(height: 14),
+                HeritageActionCard(
+                  icon: Icons.travel_explore_rounded,
+                  title: 'Explore Heritage by Location',
+                  subtitle:
+                      'Search heritage places, discover nearby sites, and open detailed cultural information.',
                   onTap: () {
                     Navigator.push(
                       context,
@@ -10787,70 +11159,29 @@ class HomeScreen extends StatelessWidget {
                     );
                   },
                 ),
-              ),
-              const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(22),
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    colors: [AppColors.brown, AppColors.clay],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                  ),
-                  borderRadius: BorderRadius.circular(30),
+                const SizedBox(height: 24),
+                SectionTitle(
+                  title: appText(code, 'aboutSystem'),
+                  subtitle: appText(code, 'aboutSystemBody'),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(
-                      Icons.travel_explore_rounded,
-                      size: 58,
-                      color: AppColors.gold,
-                    ),
-                    const SizedBox(height: 14),
-                    Text(
-                      appText(code, 'welcomeHome'),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 28,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      appText(code, 'homeIntro'),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15.5,
-                        height: 1.45,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ],
+                const SizedBox(height: 14),
+                InfoCard(
+                  icon: Icons.auto_awesome_rounded,
+                  title: appText(code, 'aiStoryTitle'),
+                  body: appText(code, 'aiStoryBody'),
                 ),
-              ),
-              const SizedBox(height: 24),
-              SectionTitle(
-                title: appText(code, 'aboutSystem'),
-                subtitle: appText(code, 'aboutSystemBody'),
-              ),
-              const SizedBox(height: 16),
-              InfoCard(
-                icon: Icons.auto_awesome_rounded,
-                title: appText(code, 'aiStoryTitle'),
-                body: appText(code, 'aiStoryBody'),
-              ),
-              InfoCard(
-                icon: Icons.directions_walk_rounded,
-                title: appText(code, 'liveMapTitle'),
-                body: appText(code, 'liveMapBody'),
-              ),
-              InfoCard(
-                icon: Icons.book_rounded,
-                title: appText(code, 'memoryJournalTitle'),
-                body: appText(code, 'memoryJournalBody'),
-              ),
-            ],
+                InfoCard(
+                  icon: Icons.directions_walk_rounded,
+                  title: appText(code, 'liveMapTitle'),
+                  body: appText(code, 'liveMapBody'),
+                ),
+                InfoCard(
+                  icon: Icons.book_rounded,
+                  title: appText(code, 'memoryJournalTitle'),
+                  body: appText(code, 'memoryJournalBody'),
+                ),
+              ],
+            ),
           ),
         );
       },
@@ -10871,7 +11202,12 @@ class HeritageVideoScreen extends StatelessWidget {
         final code = language.code;
 
         return Scaffold(
-          appBar: AppBar(title: Text(place.name)),
+          appBar: AppBar(
+            title: HeritagePageTitle(
+              text: place.name,
+              icon: Icons.place_rounded,
+            ),
+          ),
           body: ListView(
             padding: const EdgeInsets.all(18),
             children: [
@@ -10958,7 +11294,7 @@ class _NarrativeAutoPlaybackPanelState
     try {
       await _audioService.stop();
       await _audioService.speak(
-        text: story,
+        text: NarrativeSourceFormatter.storyOnly(story),
         languageCode: widget.initialLanguage.code,
       );
     } catch (error) {
@@ -10977,14 +11313,8 @@ class _NarrativeAutoPlaybackPanelState
     if (_loadingStory) {
       return InfoCard(
         icon: Icons.auto_awesome_rounded,
-        title: appText(
-          widget.initialLanguage.code,
-          'generatingStory',
-        ),
-        body: appText(
-          widget.initialLanguage.code,
-          'generatingStoryBody',
-        ),
+        title: appText(widget.initialLanguage.code, 'generatingStory'),
+        body: appText(widget.initialLanguage.code, 'generatingStoryBody'),
       );
     }
 
@@ -10996,19 +11326,26 @@ class _NarrativeAutoPlaybackPanelState
       );
     }
 
-    return InfoCard(
-      icon: Icons.auto_awesome_rounded,
-      title: appText(
-        widget.initialLanguage.code,
-        'contextStoryTitle',
-      ),
-      body: _story!,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        InfoCard(
+          icon: Icons.auto_awesome_rounded,
+          title: appText(widget.initialLanguage.code, 'contextStoryTitle'),
+          body: NarrativeSourceFormatter.storyOnly(_story!),
+        ),
+        const SizedBox(height: 12),
+        NarrativeReferenceLinks(narrative: _story!),
+      ],
     );
   }
 }
 
 class GeolocationScreen extends StatefulWidget {
-  const GeolocationScreen({super.key});
+  /// Prevent background popups/audio when tourists are on other tabs.
+  final bool isActive;
+
+  const GeolocationScreen({super.key, this.isActive = true});
 
   @override
   State<GeolocationScreen> createState() => _GeolocationScreenState();
@@ -11028,16 +11365,30 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
 
   bool loading = false;
   bool popupIsOpen = false;
-  String? lastPopupPlaceId;
-  DateTime? lastPopupTime;
+  // Narrate once per entry, re-armed only after leaving the site's geofence.
+  final Set<String> _alreadyNarrated = <String>{};
 
   @override
   void initState() {
     super.initState();
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      startLiveTracking();
+      if (mounted && widget.isActive) startLiveTracking();
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant GeolocationScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive == widget.isActive) return;
+    if (!widget.isActive) {
+      positionSubscription?.cancel();
+      positionSubscription = null;
+      _alreadyNarrated.clear();
+      // No new dialog can be opened after switching tabs.
+    } else {
+      startLiveTracking();
+    }
   }
 
   @override
@@ -11046,18 +11397,33 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     super.dispose();
   }
 
+  /// UCLM is a temporary testing location. Its approximate campus coverage
+  /// is intentionally larger than a single marker. Calibrate with real GPS
+  /// readings before field deployment. Heritage sites retain their configured
+  /// (administrator-managed) detection radius.
+  double _effectiveRadius(HeritagePlace place) {
+    if (place.id == 'uclm' && place.detectionRadiusMeters < 220) {
+      return 220;
+    }
+    return place.detectionRadiusMeters;
+  }
+
   Future<void> startLiveTracking() async {
+    if (!mounted || !widget.isActive) return;
     setState(() => loading = true);
 
     try {
       final firstPosition = await locationService.getCurrentPosition();
-      handleNewPosition(firstPosition, autoMode: true);
+      if (!mounted || !widget.isActive) return;
+      await handleNewPosition(firstPosition, autoMode: true);
 
       await positionSubscription?.cancel();
 
       positionSubscription = locationService.getLivePositionStream().listen(
         (position) {
-          handleNewPosition(position, autoMode: true);
+          if (mounted && widget.isActive) {
+            handleNewPosition(position, autoMode: true);
+          }
         },
         onError: (_) {
           if (mounted) {
@@ -11086,10 +11452,23 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     Position position, {
     required bool autoMode,
   }) async {
+    if (!mounted ||
+        !widget.isActive ||
+        !(ModalRoute.of(context)?.isCurrent ?? true))
+      return;
     final place = locationService.nearestPlace(position);
     final distance = locationService.distanceToPlace(position, place);
+    final radius = _effectiveRadius(place);
 
-    if (!mounted) return;
+    // Re-arm any previously visited site after the tourist truly leaves it.
+    for (final site in heritagePlaces) {
+      final siteDistance = locationService.distanceToPlace(position, site);
+      if (siteDistance > _effectiveRadius(site) * 1.25) {
+        _alreadyNarrated.remove(site.id);
+      }
+    }
+
+    if (!mounted || !widget.isActive) return;
 
     setState(() {
       currentPosition = position;
@@ -11101,37 +11480,33 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
       mapController.move(LatLng(position.latitude, position.longitude), 17);
     } catch (_) {}
 
-    if (distance <= place.detectionRadiusMeters) {
-      final now = DateTime.now();
-      final enoughTimePassed =
-          lastPopupTime == null ||
-          now.difference(lastPopupTime!).inSeconds >= 30;
-
-      if (!popupIsOpen && (lastPopupPlaceId != place.id || enoughTimePassed)) {
-        lastPopupPlaceId = place.id;
-        lastPopupTime = now;
-
+    if (distance <= radius) {
+      if (!popupIsOpen && !_alreadyNarrated.contains(place.id)) {
+        _alreadyNarrated.add(place.id);
         final entries = await journalService.getEntriesByPlace(place.id);
-
-        if (!mounted) return;
-
+        if (!mounted || !widget.isActive) return;
         await showPlacePopup(place, entries, distance, position.speed);
       }
-    } else if (!autoMode) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Nearest place: ${place.name}. Distance: ${distance.toStringAsFixed(0)} m. '
-            'Narrative trigger range: ${place.detectionRadiusMeters.toStringAsFixed(0)} m.',
+    } else {
+      // Hysteresis avoids continuously restarting the story on noisy GPS.
+      if (distance > radius * 1.25) _alreadyNarrated.remove(place.id);
+      if (!autoMode) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Nearest place: ${place.name}. Distance: ${distance.toStringAsFixed(0)} m. '
+              'Narrative trigger range: ${radius.toStringAsFixed(0)} m.',
+            ),
           ),
-        ),
-      );
+        );
+      }
     }
   }
 
   Future<void> forceRefresh() async {
-    lastPopupPlaceId = null;
-    lastPopupTime = null;
+    if (!widget.isActive) return;
+    // Explicit refresh may replay the current site's story on request.
+    if (nearestPlace != null) _alreadyNarrated.remove(nearestPlace!.id);
 
     setState(() => loading = true);
 
@@ -11183,7 +11558,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                   style: const TextStyle(
                     fontSize: 21,
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 5),
@@ -11254,9 +11629,17 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     double distance,
     double speed,
   ) async {
+    if (!mounted ||
+        !widget.isActive ||
+        !(ModalRoute.of(context)?.isCurrent ?? true))
+      return;
     popupIsOpen = true;
 
     final preferredLanguage = await languageService.getPreferredLanguage();
+    if (!mounted || !widget.isActive) {
+      popupIsOpen = false;
+      return;
+    }
 
     final storyFuture = geminiStoryService.generateContextAwareStory(
       place: place,
@@ -11287,7 +11670,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                   style: const TextStyle(
                     fontSize: 25,
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -11349,7 +11732,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                   style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -11374,8 +11757,12 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          appText(LanguageController.current.value.code, 'liveGeolocation'),
+        title: HeritagePageTitle(
+          text: appText(
+            LanguageController.current.value.code,
+            'liveGeolocation',
+          ),
+          icon: Icons.public_rounded,
         ),
       ),
       body: Column(
@@ -11449,7 +11836,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     ),
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   )
                 else if (nearestPlace != null && nearestDistance != null)
@@ -11458,7 +11845,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   )
                 else
@@ -11467,7 +11854,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                 const SizedBox(height: 8),
@@ -11477,7 +11864,10 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     'mapInstruction',
                   ),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 11, color: Colors.black54),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppColors.textMuted,
+                  ),
                 ),
                 const SizedBox(height: 10),
                 TextButton.icon(
@@ -11529,9 +11919,7 @@ class _MyJournalScreenState extends State<MyJournalScreen> {
   Future<void> editEntry(JournalEntry entry) async {
     final changed = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(
-        builder: (_) => EditJournalScreen(entry: entry),
-      ),
+      MaterialPageRoute(builder: (_) => EditJournalScreen(entry: entry)),
     );
 
     if (changed == true && mounted) {
@@ -11589,8 +11977,9 @@ class _MyJournalScreenState extends State<MyJournalScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          appText(LanguageController.current.value.code, 'myJournal'),
+        title: HeritagePageTitle(
+          text: appText(LanguageController.current.value.code, 'myJournal'),
+          icon: Icons.menu_book_rounded,
         ),
         actions: [
           IconButton(
@@ -11782,8 +12171,9 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(
-          appText(LanguageController.current.value.code, 'addMemory'),
+        title: HeritagePageTitle(
+          text: appText(LanguageController.current.value.code, 'addMemory'),
+          icon: Icons.edit_note_rounded,
         ),
       ),
       body: ListView(
@@ -11890,14 +12280,10 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
   }
 }
 
-
 class EditJournalScreen extends StatefulWidget {
   final JournalEntry entry;
 
-  const EditJournalScreen({
-    super.key,
-    required this.entry,
-  });
+  const EditJournalScreen({super.key, required this.entry});
 
   @override
   State<EditJournalScreen> createState() => _EditJournalScreenState();
@@ -11938,10 +12324,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
         ? pickedFile.path.split('/').last
         : pickedFile.name.trim();
 
-    final safeName = originalName.replaceAll(
-      RegExp(r'[^A-Za-z0-9._-]'),
-      '_',
-    );
+    final safeName = originalName.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
 
     final newPath =
         '${mediaDirectory.path}/${DateTime.now().microsecondsSinceEpoch}_$safeName';
@@ -12046,20 +12429,12 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
               child: Icon(Icons.broken_image_rounded),
             ),
           )
-        : Image.file(
-            File(path),
-            width: 95,
-            height: 95,
-            fit: BoxFit.cover,
-          );
+        : Image.file(File(path), width: 95, height: 95, fit: BoxFit.cover);
 
     return Stack(
       clipBehavior: Clip.none,
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: image,
-        ),
+        ClipRRect(borderRadius: BorderRadius.circular(14), child: image),
         Positioned(
           top: -8,
           right: -8,
@@ -12080,7 +12455,10 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Edit Journal Entry'),
+        title: const HeritagePageTitle(
+          text: 'Edit Journal Entry',
+          icon: Icons.edit_note_rounded,
+        ),
       ),
       body: ListView(
         padding: const EdgeInsets.all(18),
@@ -12136,10 +12514,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
           ],
           if (videoPaths.isNotEmpty) ...[
             const SizedBox(height: 18),
-            const Text(
-              'Videos',
-              style: TextStyle(fontWeight: FontWeight.w900),
-            ),
+            const Text('Videos', style: TextStyle(fontWeight: FontWeight.w900)),
             const SizedBox(height: 8),
             ...videoPaths.map(
               (path) => Column(
@@ -12230,7 +12605,7 @@ class ProfileScreen extends StatelessWidget {
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
                       fontSize: 17,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                 ),
@@ -12244,16 +12619,15 @@ class ProfileScreen extends StatelessWidget {
                 label: appText(code, 'preferredLanguage'),
                 icon: Icons.translate_rounded,
               ),
-              items: SystemSettingsService.enabledLanguagesForUi(
-                includeCode: code,
-              )
-                  .map(
-                    (language) => DropdownMenuItem<String>(
-                      value: language.code,
-                      child: Text(language.name),
-                    ),
-                  )
-                  .toList(),
+              items:
+                  SystemSettingsService.enabledLanguagesForUi(includeCode: code)
+                      .map(
+                        (language) => DropdownMenuItem<String>(
+                          value: language.code,
+                          child: Text(language.name),
+                        ),
+                      )
+                      .toList(),
               onChanged: (value) async {
                 if (value == null) return;
                 await LanguageController.setLanguageCode(value);
@@ -12277,7 +12651,12 @@ class ProfileScreen extends StatelessWidget {
       builder: (context, language, _) {
         final code = language.code;
         return Scaffold(
-          appBar: AppBar(title: Text(appText(code, 'profile'))),
+          appBar: AppBar(
+            title: HeritagePageTitle(
+              text: appText(code, 'profile'),
+              icon: Icons.person_rounded,
+            ),
+          ),
           body: ListView(
             padding: const EdgeInsets.all(18),
             children: [
@@ -12309,13 +12688,13 @@ class ProfileScreen extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 21,
                         fontWeight: FontWeight.w900,
-                        color: AppColors.deepBrown,
+                        color: AppColors.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 4),
                     Text(
                       user?.email ?? appText(code, 'noEmail'),
-                      style: const TextStyle(color: Colors.black54),
+                      style: const TextStyle(color: AppColors.textMuted),
                     ),
                     const SizedBox(height: 6),
                     if (user != null)
@@ -12400,7 +12779,7 @@ class ProfileScreen extends StatelessWidget {
                     'View Bookmarked Sites',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                   subtitle: const Text(
@@ -12419,12 +12798,6 @@ class ProfileScreen extends StatelessWidget {
               ),
               const SizedBox(height: 18),
               profileLanguageSelector(context, code),
-              const SizedBox(height: 18),
-              InfoCard(
-                icon: Icons.info_rounded,
-                title: appText(code, 'systemNote'),
-                body: appText(code, 'systemNoteBody'),
-              ),
             ],
           ),
         );
@@ -12550,7 +12923,12 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Change Password')),
+      appBar: AppBar(
+        title: const HeritagePageTitle(
+          text: 'Change Password',
+          icon: Icons.lock_reset_rounded,
+        ),
+      ),
       body: ListView(
         padding: const EdgeInsets.all(18),
         children: [
@@ -12681,7 +13059,7 @@ class VideoPlaceCard extends StatelessWidget {
           place.name,
           style: const TextStyle(
             fontWeight: FontWeight.w900,
-            color: AppColors.deepBrown,
+            color: AppColors.textPrimary,
           ),
         ),
         subtitle: Text(
@@ -12722,6 +13100,58 @@ class LocalJournalImageThumb extends StatelessWidget {
   }
 }
 
+/// Displays the saved site image rather than a generic book marker.
+/// The UCLM testing site prefers the verified campus file in PlaceImageService.
+class JournalSiteThumbnail extends StatelessWidget {
+  final String placeId;
+  const JournalSiteThumbnail({super.key, required this.placeId});
+
+  @override
+  Widget build(BuildContext context) {
+    HeritagePlace? site;
+    for (final item in heritagePlaces) {
+      if (item.id == placeId) {
+        site = item;
+        break;
+      }
+    }
+    final selectedSite = site;
+    if (selectedSite == null) {
+      return _placeholder();
+    }
+    return FutureBuilder<List<String>>(
+      future: PlaceImageService().getPlaceImageUrls(selectedSite, limit: 1),
+      builder: (context, snapshot) {
+        final urls = snapshot.data;
+        if (urls == null || urls.isEmpty) return _placeholder();
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(13),
+          child: Image.network(
+            urls.first,
+            width: 64,
+            height: 64,
+            fit: BoxFit.cover,
+            errorBuilder: (_, __, ___) => _placeholder(),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _placeholder() => Container(
+    width: 64,
+    height: 64,
+    decoration: BoxDecoration(
+      color: AppColors.surfaceMuted,
+      borderRadius: BorderRadius.circular(13),
+    ),
+    child: Icon(
+      placeId == 'uclm' ? Icons.school_rounded : Icons.place_rounded,
+      color: AppColors.brown,
+    ),
+  );
+}
+
 class JournalCard extends StatelessWidget {
   final JournalEntry entry;
   final VoidCallback? onEdit;
@@ -12747,10 +13177,7 @@ class JournalCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                const CircleAvatar(
-                  backgroundColor: AppColors.gold,
-                  child: Icon(Icons.book_rounded, color: AppColors.brown),
-                ),
+                JournalSiteThumbnail(placeId: entry.placeId),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
@@ -12758,7 +13185,7 @@ class JournalCard extends StatelessWidget {
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
                       fontSize: 17,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                 ),
@@ -12788,13 +13215,13 @@ class JournalCard extends StatelessWidget {
                 const Icon(
                   Icons.schedule_rounded,
                   size: 16,
-                  color: Colors.black45,
+                  color: AppColors.textMuted,
                 ),
                 const SizedBox(width: 6),
                 Text(
                   heritageBotTimestamp(entry.createdAtMillis),
                   style: const TextStyle(
-                    color: Colors.black54,
+                    color: AppColors.textMuted,
                     fontSize: 12,
                     fontWeight: FontWeight.w700,
                   ),
@@ -12978,7 +13405,7 @@ class _LocalJournalVideoPlayerState extends State<LocalJournalVideoPlayer> {
     }
 
     return Card(
-      color: Colors.white,
+      color: AppColors.card,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -12987,12 +13414,15 @@ class _LocalJournalVideoPlayerState extends State<LocalJournalVideoPlayer> {
           children: [
             Row(
               children: [
-                const Icon(Icons.video_file_rounded, color: AppColors.brown),
+                const Icon(Icons.video_file_rounded, color: AppColors.gold),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     widget.title,
-                    style: const TextStyle(fontWeight: FontWeight.w900),
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w900,
+                      color: AppColors.textPrimary,
+                    ),
                   ),
                 ),
               ],
@@ -13124,7 +13554,7 @@ class _HeritageVideoPlayerState extends State<HeritageVideoPlayer> {
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
                       fontSize: 16,
-                      color: AppColors.deepBrown,
+                      color: AppColors.textPrimary,
                     ),
                   ),
                 ),
@@ -13165,35 +13595,6 @@ class _HeritageVideoPlayerState extends State<HeritageVideoPlayer> {
           ],
         ),
       ),
-    );
-  }
-}
-
-class SectionTitle extends StatelessWidget {
-  final String title;
-  final String subtitle;
-
-  const SectionTitle({super.key, required this.title, required this.subtitle});
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          title,
-          style: const TextStyle(
-            fontSize: 23,
-            fontWeight: FontWeight.w900,
-            color: AppColors.deepBrown,
-          ),
-        ),
-        const SizedBox(height: 5),
-        Text(
-          subtitle,
-          style: const TextStyle(color: Colors.black54, height: 1.4),
-        ),
-      ],
     );
   }
 }
@@ -13243,7 +13644,7 @@ class AiGeneratedImageCard extends StatelessWidget {
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w900,
-                    color: AppColors.deepBrown,
+                    color: AppColors.textPrimary,
                   ),
                 ),
               ),
@@ -13288,7 +13689,7 @@ class AiGeneratedImageCard extends StatelessWidget {
           const Text(
             'Swipe left or right to view photos. Photos are retrieved from online open heritage image sources when available; otherwise, the app shows a safe preview.',
             style: TextStyle(
-              color: Colors.black54,
+              color: AppColors.textMuted,
               fontWeight: FontWeight.w600,
               height: 1.35,
             ),
@@ -13462,10 +13863,11 @@ class HeritagePhotoFallback extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(16),
         gradient: const LinearGradient(
-          colors: [AppColors.deepBrown, AppColors.brown, AppColors.clay],
+          colors: [AppColors.surfaceRaised, AppColors.surface, AppColors.bg],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
+        border: Border.all(color: AppColors.line),
       ),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -13482,7 +13884,7 @@ class HeritagePhotoFallback extends StatelessWidget {
               name,
               textAlign: TextAlign.center,
               style: const TextStyle(
-                color: Colors.white,
+                color: AppColors.textPrimary,
                 fontWeight: FontWeight.w900,
                 fontSize: 18,
               ),
@@ -13492,99 +13894,4 @@ class HeritagePhotoFallback extends StatelessWidget {
       ),
     );
   }
-}
-
-class InfoCard extends StatelessWidget {
-  final IconData icon;
-  final String title;
-  final String body;
-
-  const InfoCard({
-    super.key,
-    required this.icon,
-    required this.title,
-    required this.body,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      color: AppColors.card,
-      elevation: 0,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-      child: Padding(
-        padding: const EdgeInsets.all(17),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            CircleAvatar(
-              backgroundColor: AppColors.gold.withOpacity(0.35),
-              child: Icon(icon, color: AppColors.brown),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w900,
-                      fontSize: 16,
-                      color: AppColors.deepBrown,
-                    ),
-                  ),
-                  const SizedBox(height: 5),
-                  Text(body, style: const TextStyle(height: 1.4)),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-InputDecoration inputDecoration({
-  required String label,
-  required IconData icon,
-  Widget? suffix,
-}) {
-  return InputDecoration(
-    labelText: label,
-    prefixIcon: Icon(icon),
-    suffixIcon: suffix,
-    filled: true,
-    fillColor: Colors.white,
-    border: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(18),
-      borderSide: BorderSide.none,
-    ),
-    focusedBorder: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(18),
-      borderSide: const BorderSide(color: AppColors.clay, width: 1.5),
-    ),
-  );
-}
-
-ButtonStyle mainButtonStyle() {
-  return ElevatedButton.styleFrom(
-    backgroundColor: AppColors.brown,
-    foregroundColor: Colors.white,
-    padding: const EdgeInsets.symmetric(vertical: 15),
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-    textStyle: const TextStyle(fontWeight: FontWeight.w900),
-  );
-}
-
-ButtonStyle socialButtonStyle() {
-  return OutlinedButton.styleFrom(
-    foregroundColor: AppColors.brown,
-    backgroundColor: Colors.white,
-    padding: const EdgeInsets.symmetric(vertical: 14),
-    side: const BorderSide(color: AppColors.gold),
-    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-    textStyle: const TextStyle(fontWeight: FontWeight.w900),
-  );
 }

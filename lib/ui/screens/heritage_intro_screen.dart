@@ -6,17 +6,14 @@ class HeritageIntroSlide {
   final String eyebrow;
   final String title;
   final String description;
-  final String imageFileName;
+  final String imageAssetPath;
 
   const HeritageIntroSlide({
     required this.eyebrow,
     required this.title,
     required this.description,
-    required this.imageFileName,
+    required this.imageAssetPath,
   });
-
-  String get imageUrl =>
-      'https://commons.wikimedia.org/wiki/Special:FilePath/${Uri.encodeComponent(imageFileName)}';
 }
 
 class HeritageIntroScreen extends StatefulWidget {
@@ -39,21 +36,21 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
       title: 'History is closer than you think.',
       description:
           'Explore meaningful heritage places and understand the people, events, and memories that shaped Cebu.',
-      imageFileName: 'Night shot of Casa Gorordo.jpg',
+      imageAssetPath: 'assets/images/heritage_intro_1.jpg',
     ),
     HeritageIntroSlide(
       eyebrow: 'HEAR THE STORY',
       title: 'Let the past speak to you.',
       description:
           'HeritageBot turns verified historical information into clear AI-guided narratives in your preferred language.',
-      imageFileName: 'Casa Gorordo Museum 10.jpg',
+      imageAssetPath: 'assets/images/heritage_intro_2.jpg',
     ),
     HeritageIntroSlide(
       eyebrow: 'EXPLORE IN PLACE',
       title: 'Walk into Cebu’s living history.',
       description:
           'Use geolocation and in-app navigation to reach heritage sites, then unlock their stories when you arrive.',
-      imageFileName: 'Fort San Pedro, Cebu City.jpg',
+      imageAssetPath: 'assets/images/heritage_intro_3.jpg',
     ),
   ];
 
@@ -98,7 +95,7 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: const Color(0xFF160B07),
       body: PageView.builder(
         controller: _controller,
         itemCount: _slides.length,
@@ -110,15 +107,16 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
           return Stack(
             fit: StackFit.expand,
             children: [
-              Image.network(
-                slide.imageUrl,
+              Image.asset(
+                slide.imageAssetPath,
+                gaplessPlayback: true,
                 fit: BoxFit.cover,
-                filterQuality: FilterQuality.medium,
+                filterQuality: FilterQuality.high,
                 errorBuilder: (_, __, ___) {
                   return Container(
                     decoration: const BoxDecoration(
                       gradient: LinearGradient(
-                        colors: [AppColors.brown, AppColors.deepBrown],
+                        colors: [Color(0xFF69442C), Color(0xFF160B07)],
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
                       ),
@@ -137,11 +135,12 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     colors: [
-                      Color(0x22000000),
-                      Color(0x33000000),
-                      Color(0xE6000000),
+                      Color(0x180B0604),
+                      Color(0x380B0604),
+                      Color(0xC80E0805),
+                      Color(0xFF160B07),
                     ],
-                    stops: [0, 0.42, 1],
+                    stops: [0, 0.35, 0.67, 1],
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                   ),
@@ -210,7 +209,7 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
                       Text(
                         slide.description,
                         style: const TextStyle(
-                          color: Colors.white70,
+                          color: Color(0xFFF1E5D6),
                           fontSize: 15,
                           height: 1.55,
                           fontWeight: FontWeight.w500,
@@ -230,7 +229,7 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
                                 borderRadius: BorderRadius.circular(99),
                                 color: dotIndex == index
                                     ? AppColors.gold
-                                    : Colors.white38,
+                                    : Colors.white70,
                               ),
                             ),
                           ),
@@ -238,7 +237,7 @@ class _HeritageIntroScreenState extends State<HeritageIntroScreen> {
                           Text(
                             '${index + 1}/${_slides.length}',
                             style: const TextStyle(
-                              color: Colors.white54,
+                              color: Color(0xFFF1E5D6),
                               fontWeight: FontWeight.w700,
                             ),
                           ),
