@@ -169,9 +169,19 @@ class FakeGeolocatorPlatform extends GeolocatorPlatform {
     return fix;
   }
 
+  /// Like the native plugins, a new subscription first delivers the device's
+  /// current fix (when GPS is on and permission is granted), then every later
+  /// update pushed through [liveFixes].
   @override
-  Stream<Position> getPositionStream({LocationSettings? locationSettings}) =>
-      liveFixes.stream;
+  Stream<Position> getPositionStream({
+    LocationSettings? locationSettings,
+  }) async* {
+    final fix = currentFix;
+    final granted = permission != LocationPermission.denied &&
+        permission != LocationPermission.deniedForever;
+    if (fix != null && serviceEnabled && granted) yield fix;
+    yield* liveFixes.stream;
+  }
 
   @override
   Future<bool> openAppSettings() async => true;
@@ -210,10 +220,14 @@ class FakeChannelPlugins {
   final List<MethodCall> facebookCalls = <MethodCall>[];
   final List<MethodCall> ttsCalls = <MethodCall>[];
 
-  /// Text passed to FlutterTts.speak().
+  /// Text passed to FlutterTts.speak(). On Android the plugin sends
+  /// `{text: ..., focus: ...}`; elsewhere it sends the text itself.
   List<String> get spokenTexts => ttsCalls
       .where((call) => call.method == 'speak')
-      .map((call) => call.arguments.toString())
+      .map((call) {
+        final args = call.arguments;
+        return args is Map ? '${args['text']}' : args.toString();
+      })
       .toList();
 
   void clear() {

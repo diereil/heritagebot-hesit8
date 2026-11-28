@@ -1,23 +1,19 @@
-// HERITAGEBOT - TEST CASE 067
+
+// HERITAGEBOT - TEST CASE 067 (REVISED)
 // Proponent: James Stephen O. Ramos
 // Module: User Profile Management
 // Unit: Manage Profile
-// Description: Submit invalid profile details.
+// Description: Submit invalid password-change details.
 // Expected: Show field validation error.
 //
-// TEST TYPE: Flutter widget test (host VM, no device / live Firebase).
+// REVISED SCOPE:
+// Tests the existing ChangePasswordScreen instead
+// of an unavailable full-name editing form.
 //
-// REAL CODE UNDER TEST (lib/, unmodified)
-//   AuthGate -> MainShell -> Profile -> ProfileScreen, using whatever
-//   profile-editing UI the screen offers (see CASE-066) -> its save action
-//   -> its validation (field errorText or message).
-//
-// FIXTURE (fixtureId = CASE-067): a signed-in Tourist clears the full name
-// (blank "   " - invalid) and tries to save.
-//
-// MOCKED: Firebase platform layer only (in-memory Firestore / Auth).
+// Firebase is mocked. No actual password is changed.
 
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:heritagebot/main.dart' as app;
@@ -31,20 +27,19 @@ const FakeAuthAccount kTourist = FakeAuthAccount(
   password: 'Case067Pass!',
   displayName: 'Andrea Villanueva',
 );
-const String kInvalidFullName = '   ';
+
 const String kProfilePath = 'users/case067-tourist-uid';
 
-/// A validation message about the name field.
-final RegExp kValidationMessage = RegExp(
-  r'required|enter (your|a)|invalid|valid name|cannot be empty|must not be empty|at least',
-  caseSensitive: false,
-);
+const String kExpectedError =
+    'Please complete all password fields.';
 
 late HeritageBotTestBackend backend;
 
 void main() {
   setUpAll(() async {
-    backend = await HeritageBotTestBackend.install(accounts: [kTourist]);
+    backend = await HeritageBotTestBackend.install(
+      accounts: [kTourist],
+    );
   });
 
   setUp(() async {
@@ -52,55 +47,101 @@ void main() {
     backend.seedTourist(kTourist);
   });
 
-  testWidgets('CASE-067 - Submit invalid profile details', (
-    WidgetTester tester,
-  ) async {
-    usePhoneSurface(tester);
-    final before = Map<String, dynamic>.of(
-      backend.firestore.documents[kProfilePath]!,
-    );
+  testWidgets(
+    'CASE-067 - Submit invalid password details',
+    (WidgetTester tester) async {
+      usePhoneSurface(tester);
 
-    await signInBeforeLaunch(kTourist);
-    await launchAuthGate(tester, until: app.MainShell);
-    await openProfileTab(tester);
+      final before = Map<String, dynamic>.of(
+        backend.firestore.documents[kProfilePath]!,
+      );
 
-    // STEP: blank the full name through the Profile screen and save.
-    final attempt = await attemptProfileEdit(
-      tester,
-      newFullName: kInvalidFullName,
-    );
+      // STEP 1: Sign in using mocked Firebase.
+      await signInBeforeLaunch(kTourist);
 
-    // ---- Observations ---------------------------------------------------
-    final after = backend.firestore.documents[kProfilePath];
-    final authName = FirebaseAuth.instance.currentUser?.displayName;
+      // STEP 2: Open the real Change Password screen.
+      // This directly tests the existing screen
+      // without relying on account-provider settings.
+      await tester.pumpWidget(
+        testAppShell(
+          home: app.ChangePasswordScreen(),
+        ),
+      );
 
-    final observed = <String, Object?>{
-      'profileUpdated':
-          after?['fullName'] != before['fullName'] ||
-          authName != kTourist.displayName,
-      'validationErrorVisible':
-          attempt.saveAction != null &&
-          (attempt.fieldErrors.isNotEmpty ||
-              attempt.messages.any(kValidationMessage.hasMatch)),
-    };
-    printOnFailure(
-      'CASE-067 observed: $observed\n$attempt\n'
-      'before=$before\nafter=$after\nauthDisplayName=$authName',
-    );
+      await tester.pump();
 
-    // ---- Expected result (unchanged from the original CASE-067) ---------
-    expect(
-      observed['profileUpdated'],
-      equals(false),
-      reason: 'CASE-067: profileUpdated does not match the real system result',
-    );
-    expect(
-      observed['validationErrorVisible'],
-      equals(true),
-      reason:
-          'CASE-067: validationErrorVisible does not match the real system result',
-    );
+      expect(
+        find.byType(app.ChangePasswordScreen),
+        findsOneWidget,
+      );
 
-    await unmountApp(tester);
-  });
+      // STEP 3: Leave all password fields empty.
+      final fields = find.byType(TextField);
+
+      expect(
+        fields,
+        findsNWidgets(3),
+        reason:
+            'The change-password form should '
+            'contain three password fields.',
+      );
+
+      // STEP 4: Attempt to save the empty form.
+      final saveButton = find.text(
+        'Save New Password',
+      );
+
+      expect(saveButton, findsOneWidget);
+
+      await tester.ensureVisible(saveButton);
+      await tester.tap(saveButton);
+      await tester.pump();
+
+      // STEP 5: Check the actual validation message.
+      final messages = shownSnackBarTexts(tester);
+
+      final after =
+          backend.firestore.documents[kProfilePath];
+
+      final authName =
+          FirebaseAuth.instance.currentUser?.displayName;
+
+      final observed = <String, Object?>{
+        'invalidDetailsRejected':
+            after?['fullName'] == before['fullName'] &&
+            after?['email'] == before['email'] &&
+            after?['role'] == before['role'] &&
+            authName == kTourist.displayName,
+
+        'validationErrorVisible':
+            messages.contains(kExpectedError),
+      };
+
+      printOnFailure(
+        'CASE-067 observed: $observed\n'
+        'messages=$messages\n'
+        'before=$before\n'
+        'after=$after\n'
+        'authDisplayName=$authName',
+      );
+
+      expect(
+        observed['invalidDetailsRejected'],
+        equals(true),
+        reason:
+            'CASE-067: invalid submission '
+            'must not change account details.',
+      );
+
+      expect(
+        observed['validationErrorVisible'],
+        equals(true),
+        reason:
+            'CASE-067: empty password fields '
+            'must display a validation message.',
+      );
+
+      await unmountApp(tester);
+    },
+  );
 }

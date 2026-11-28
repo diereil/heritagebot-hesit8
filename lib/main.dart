@@ -13,6 +13,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import 'firebase_options.dart';
 
@@ -35,6 +36,8 @@ import 'models/navigation_route.dart';
 import 'services/ai_image_service.dart';
 import 'services/auth_service.dart';
 import 'services/community_submission_service.dart';
+import 'services/contributor_notification_service.dart';
+import 'ui/screens/contributor_notifications_screen.dart';
 import 'services/story_source_codec.dart';
 import 'services/community_fact_check_service.dart';
 import 'services/narrative_source_formatter.dart';
@@ -49,11 +52,18 @@ import 'services/heritage_media_service.dart';
 import 'services/knowledge_base_service.dart';
 import 'services/ai_narrative_service.dart';
 import 'services/language_service.dart';
+import 'services/heritage_translation_service.dart';
+import 'ui/widgets/heritage_translated_content.dart';
+import 'services/optional_story_reference.dart';
+import 'ui/widgets/heritage_localized_text.dart';
 import 'services/user_service.dart';
 import 'services/heritage_discovery_service.dart';
 import 'services/navigation_service.dart';
+import 'services/heritage_arrival_policy.dart';
 import 'services/system_settings_service.dart';
 import 'services/usage_analytics_service.dart';
+
+final HeritageVisitTracker heritageVisitTracker = HeritageVisitTracker();
 
 const String geminiApiKey = String.fromEnvironment('GEMINI_API_KEY');
 const String geminiModel = 'gemini-3.1-flash-lite';
@@ -92,7 +102,7 @@ class HeritagePageTitle extends StatelessWidget {
         Icon(icon, size: 21, color: AppColors.gold),
         const SizedBox(width: 8),
         Flexible(
-          child: Text(
+          child: HeritageLocalizedText(
             text,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -104,30 +114,91 @@ class HeritagePageTitle extends StatelessWidget {
   }
 }
 
+/// Translates Firestore/site informational paragraphs at display time while
+/// keeping their saved source text and references unchanged.
+class HeritageTranslatedInfoCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String body;
+
+  const HeritageTranslatedInfoCard({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.body,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<AppLanguage>(
+      valueListenable: LanguageController.current,
+      builder: (context, language, _) {
+        final translatedTitle = translateUiText(language.code, title);
+        if (language.code == 'en' || body.trim().isEmpty) {
+          return InfoCard(icon: icon, title: translatedTitle, body: body);
+        }
+        return FutureBuilder<String>(
+          future: HeritageTranslationService().translateForDisplay(
+            text: body,
+            languageCode: language.code,
+          ),
+          builder: (context, snapshot) {
+            final translatedBody = snapshot.hasData
+                ? snapshot.data!
+                : snapshot.hasError
+                ? '${appText(language.code, 'translationUnavailable')}\n$body'
+                : appText(language.code, 'translatingContent');
+            return InfoCard(
+              icon: icon,
+              title: translatedTitle,
+              body: translatedBody,
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
 class HeritageBotApp extends StatelessWidget {
   const HeritageBotApp({super.key});
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'HeritageBot',
-      debugShowCheckedModeBanner: false,
-      theme: HeritageBotTheme.light,
-      home: const HeritageSplashScreen(nextScreen: AuthGate()),
+    // Refresh app-level labels when a tourist changes languages. Routes and
+    // account state stay intact; the selected language is stored per account.
+    return ValueListenableBuilder<AppLanguage>(
+      valueListenable: LanguageController.current,
+      builder: (context, language, _) => MaterialApp(
+        title: 'HeritageBot',
+        debugShowCheckedModeBanner: false,
+        theme: HeritageBotTheme.light,
+        home: const HeritageSplashScreen(nextScreen: AuthGate()),
+      ),
     );
   }
 }
 
 class PlaceImageService {
   static final Map<String, List<String>> _cache = {};
+  static final Map<String, String> _originalForThumbnail = {};
+
+  static String? originalFor(String thumbnailUrl) =>
+      _originalForThumbnail[thumbnailUrl];
 
   // STRICT MODE:
   // Only these manually verified Wikimedia Commons file titles are used.
   // This prevents wrong nearby photos, parade photos, logos, seals, and random search results.
   // If a place has fewer than 5 verified files, the carousel shows fewer correct photos instead
   // of forcing 5 inaccurate images.
+  // Checked campus view. The old Commons file 'University-of-cebu-LM.jpg'
+  // is described on Commons as *UC Banilad*, so never label it UCLM.
+  // External campus photograph: SchoolFinderPH UCLM location page.
+  static const String verifiedUclmPhotoUrl =
+      'https://media.schoolfinderph.com/schools/university-of-cebu-lapu-lapu-and-mandaue/3.jpg';
+  static const String verifiedCasaGorordoPhotoUrl =
+      'https://commons.wikimedia.org/wiki/Special:FilePath/Night%20shot%20of%20Casa%20Gorordo.jpg';
   static const Map<String, List<String>> _verifiedCommonsFiles = {
-    'uclm': ['File:University-of-cebu-LM.jpg'],
     'casa_gorordo': [
       'File:Night shot of Casa Gorordo.jpg',
       'File:Casa Gorordo Museum 10.jpg',
@@ -158,7 +229,10 @@ class PlaceImageService {
     HeritagePlace place, {
     int limit = 5,
   }) async {
-    final cacheKey = '${place.id}-$limit-strict-v1';
+    // Do not trust legacy Firestore imageUrls for the UCLM testing site:
+    // previous records contained an unrelated portrait photograph.
+    if (place.id == 'uclm') return [verifiedUclmPhotoUrl];
+    final cacheKey = '${place.id}-$limit-strict-v2';
 
     if (_cache.containsKey(cacheKey)) {
       return _cache[cacheKey]!;
@@ -177,6 +251,11 @@ class PlaceImageService {
       await _addWikipediaSummaryImage(place, urls, 1);
     }
 
+    // A verified direct-file redirect remains available if Commons API
+    // returned no records (for example due to a temporary API failure).
+    if (urls.isEmpty && place.id == 'casa_gorordo') {
+      urls.add(verifiedCasaGorordoPhotoUrl);
+    }
     final result = urls.take(limit).toList();
     _cache[cacheKey] = result;
     return result;
@@ -382,6 +461,11 @@ class PlaceImageService {
       // Use only one URL per file to avoid duplicate carousel items.
       final thumbUrl = firstInfo['thumburl'];
       final originalUrl = firstInfo['url'];
+      if (thumbUrl is String &&
+          originalUrl is String &&
+          originalUrl.startsWith('https://')) {
+        _originalForThumbnail[thumbUrl] = originalUrl;
+      }
 
       _safeAddImageUrl(
         urls,
@@ -458,9 +542,30 @@ class PlaceImageService {
 }
 
 String heritageBotTimestamp(int millis) {
-  if (millis <= 0) return 'Time unavailable';
+  if (millis <= 0)
+    return translateUiText(
+      LanguageController.current.value.code,
+      'Time unavailable',
+    );
 
   final date = DateTime.fromMillisecondsSinceEpoch(millis).toLocal();
+  final code = LanguageController.current.value.code;
+  final day = date.day.toString().padLeft(2, '0');
+  final month = date.month.toString().padLeft(2, '0');
+  final minute24 = date.minute.toString().padLeft(2, '0');
+  final hour24 = date.hour.toString().padLeft(2, '0');
+  if (code == 'ja') {
+    return '${date.year}年${date.month}月${date.day}日 • $hour24:$minute24';
+  }
+  if (code == 'ko') {
+    return '${date.year}년 ${date.month}월 ${date.day}일 • $hour24:$minute24';
+  }
+  if (code == 'zh') {
+    return '${date.year}年${date.month}月${date.day}日 • $hour24:$minute24';
+  }
+  if (code == 'nl' || code == 'es' || code == 'fil') {
+    return '$day/$month/${date.year} • $hour24:$minute24';
+  }
   const months = <String>[
     'Jan',
     'Feb',
@@ -525,10 +630,11 @@ class GeminiStoryService {
     required double speedMetersPerSecond,
     required List<JournalEntry> memories,
     required AppLanguage preferredLanguage,
+    HeritageNarrativePhase phase = HeritageNarrativePhase.nearby,
   }) async {
     if (geminiApiKey.isEmpty) {
       return NarrativeSourceFormatter.attach(
-        'Gemini AI is not configured. No historical narrative can be verified without approved source records.',
+        appText(preferredLanguage.code, 'geminiNotConfigured'),
         const <HistoricalContent>[],
       );
     }
@@ -558,11 +664,20 @@ class GeminiStoryService {
     );
 
     if (ragResult.documents.isEmpty) {
+      // UCLM is a campus/testing location, not one of the approved heritage
+      // source records. Give visitors a transparently labeled official-campus
+      // profile rather than a misleading or invented RAG citation.
+      if (place.id == 'uclm' ||
+          place.name.toLowerCase().contains('lapu-lapu and mandaue')) {
+        return _generateVerifiedCampusInformation(
+          place: place,
+          preferredLanguage: preferredLanguage,
+          phase: phase,
+          distanceMeters: distanceMeters,
+        );
+      }
       return NarrativeSourceFormatter.attach(
-        'No approved, source-linked historical records were retrieved for '
-        '${place.name}. Please ask the HeritageBot administrator to register '
-        'verified references in AI Knowledge Base before generating a '
-        'historical narrative.',
+        appText(preferredLanguage.code, 'noRetrievedReferences'),
         const <HistoricalContent>[],
       );
     }
@@ -591,6 +706,24 @@ class GeminiStoryService {
         )
         .join('; ');
 
+    final phaseDescription = switch (phase) {
+      HeritageNarrativePhase.nearby =>
+        'NEARBY DISCOVERY: Say the tourist is near the site, not at it. '
+            'Give a short, intriguing, sourced preview (100–160 words).',
+      HeritageNarrativePhase.approaching =>
+        'APPROACHING: Say the tourist is approaching the site and give a '
+            'brief, sourced anticipation (100–160 words). Never say they arrived.',
+      HeritageNarrativePhase.arrived =>
+        'VERIFIED ARRIVAL: Say the tourist is now within the heritage site '
+            'area (not necessarily at its central map pin). Give an engaging '
+            'in-depth 600–700-word educational tour (target approximately 650 words) '
+            'ONLY if the approved source documents support that much factual detail; '
+            'otherwise write a shorter, fully sourced account. Organize the tour '
+            'into 6–9 distinct paragraphs covering verified origins, key people, '
+            'events, architecture or artwork, little-known details, present-day '
+            'significance and observations a visitor can make.',
+    };
+
     final prompt =
         '''
 You are HeritageBot, an AI-based historical narrative generator for Cebu heritage tourism.
@@ -600,7 +733,7 @@ Generate a context-aware story for the user.
 Place: ${place.name}
 Location: ${place.location}
 Distance from user: ${(distanceMeters / 1000).toStringAsFixed(2)} km
-Within recognized site area: ${distanceMeters <= (place.id == 'uclm' && place.detectionRadiusMeters < 220 ? 220 : place.detectionRadiusMeters)}
+Narrative stage: $phaseDescription
 User movement context: $speedText
 
 RETRIEVED VERIFIED CONTEXT:
@@ -623,46 +756,75 @@ STRICT LANGUAGE RULES:
 Content requirements:
 - Use simple, friendly words for tourists and students.
 - Make it immersive and meaningful.
-- Base historical claims ONLY on the SOURCE_ID evidence text above.
-- Attach [H1], [H2], etc. to every historical factual paragraph, using only the IDs of records actually supporting the paragraph.
-- Do not invent source IDs or imply evidence that a source does not contain.
+- Base historical claims ONLY on the approved, retrieved SOURCE_ID evidence text above.
+- Do NOT treat unapproved community stories, personal memories, unlinked information, or the model's general knowledge as historical evidence.
+- Attach [H1], [H2], etc. to every historical factual paragraph, using only the IDs of records that DIRECTLY substantiate the paragraph's claims.
+- Do not invent source IDs, citations, dates, people, quotations, or imply evidence that a source does not contain.
 - Do not add a References section yourself; HeritageBot will assemble it from the cited IDs.
 - Do not invent fake dates, names, events, or unsupported historical claims.
 - If the retrieved context does not support a detail, leave that detail out.
 - If the user has saved memories, connect them gently to the place without treating personal memories as verified historical facts.
-- If within the recognized site area, say the tourist is NOW AT that site, not merely near it.
-- If outside, say the tourist is NEAR the site. Do not claim exact placement without reliable GPS.
-- Keep it around 2 to 4 short paragraphs.
+- Follow the narrative stage exactly; NEVER describe arrival for nearby or approaching.
+- Only assert verified arrival when phase is VERIFIED ARRIVAL, as confirmed by independent GPS checks.
+- For a VERIFIED ARRIVAL tour, AIM FOR 650 WORDS (acceptable target range: 600–700 words) ONLY when the approved cited evidence supports a rich account of that length.
+- If the evidence does not support 600 words, write fewer words rather than padding, repeating facts, embellishing, or inventing history. Historical accuracy and proper citations take priority over length.
+- Keep NEARBY and APPROACHING stories short (100–160 words); never expand those previews to the full arrival length.
+- Give historically meaningful context and carefully attributed interesting details, not generic praise or repeated dates.
+- Include one engaging and surprising 'Did you know?' fact ONLY if the provided source expressly supports it, with its [Hn] citation.
+- When supported by the source, explain what visitors can see today and why a historical event, building detail, or local tradition matters.
+- Connect evidence to context and meaning rather than repeating location and founding dates.
+- Do not pad the answer or restate the same fact. If evidence is sparse, give a shorter accurate answer.
+- Avoid telling visitors to visit the administrator in the interesting-facts section; instead use the available verified evidence.
 ''';
 
     try {
-      final response = await http
+      final requestBody = jsonEncode({
+        'contents': [
+          {
+            'parts': [
+              {'text': prompt},
+            ],
+          },
+        ],
+        'generationConfig': {'temperature': 0.35, 'maxOutputTokens': 3500},
+      });
+      http.Response response = await http
           .post(
             uri,
             headers: {
               'Content-Type': 'application/json',
               'x-goog-api-key': geminiApiKey,
             },
-            body: jsonEncode({
-              'contents': [
-                {
-                  'parts': [
-                    {'text': prompt},
-                  ],
-                },
-              ],
-              'generationConfig': {'temperature': 0.45, 'maxOutputTokens': 650},
-            }),
+            body: requestBody,
           )
-          .timeout(const Duration(seconds: 25));
+          .timeout(const Duration(seconds: 45));
+      // Transient Gemini overload is common during exhibits; retry only
+      // temporary server / quota-throttling responses, never auth failures.
+      if (response.statusCode == 429 || response.statusCode == 503) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        response = await http
+            .post(
+              uri,
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': geminiApiKey,
+              },
+              body: requestBody,
+            )
+            .timeout(const Duration(seconds: 45));
+      }
 
       if (response.statusCode != 200) {
         debugPrint(
-          'Gemini narrative generation failed: HTTP ${response.statusCode} ${response.body}',
+          'Gemini narrative generation failed: HTTP ${response.statusCode}',
         );
+        final message = response.statusCode == 401 || response.statusCode == 403
+            ? 'Gemini access was denied (HTTP ${response.statusCode}). '
+                  'Check the API key permissions and rebuild the APK.'
+            : 'Source-backed narrative generation could not finish '
+                  '(HTTP ${response.statusCode}). Check the connection or retry.';
         return NarrativeSourceFormatter.attach(
-          'Source-backed narrative generation is temporarily unavailable. '
-          'Please try again; no historical claims were returned without citations.',
+          message,
           const <HistoricalContent>[],
         );
       }
@@ -677,9 +839,7 @@ Content requirements:
           ragResult.documents,
         )) {
           return NarrativeSourceFormatter.attach(
-            'The AI response did not provide a valid citation to any '
-            'retrieved historical record. Please regenerate the narrative '
-            'or have an administrator review the knowledge base.',
+            appText(preferredLanguage.code, 'invalidCitations'),
             const <HistoricalContent>[],
           );
         }
@@ -720,17 +880,123 @@ Content requirements:
       }
 
       return NarrativeSourceFormatter.attach(
-        'Source-backed narrative generation is temporarily unavailable. '
-        'Please try again; no historical claims were returned without citations.',
+        appText(preferredLanguage.code, 'generationUnavailable'),
         const <HistoricalContent>[],
       );
     } catch (error) {
       debugPrint('Gemini narrative generation error: $error');
       return NarrativeSourceFormatter.attach(
-        'Source-backed narrative generation is temporarily unavailable. '
-        'Please try again; no historical claims were returned without citations.',
+        appText(preferredLanguage.code, 'generationUnavailable'),
         const <HistoricalContent>[],
       );
+    }
+  }
+
+  /// A separately labeled, AI-written campus introduction grounded in the
+  /// university's official public facts. This is NOT presented as approved
+  /// Firestore RAG evidence, and never fabricates an [Hn] citation.
+  Future<String> _generateVerifiedCampusInformation({
+    required HeritagePlace place,
+    required AppLanguage preferredLanguage,
+    required HeritageNarrativePhase phase,
+    required double distanceMeters,
+  }) async {
+    final fallback = NarrativeSourceFormatter.attach(
+      '${_uclmPhaseIntro(preferredLanguage.code, phase)}\n\n'
+      '${_officialUclmOverview(preferredLanguage.code)}',
+      const <HistoricalContent>[],
+    );
+    if (geminiApiKey.isEmpty) return fallback;
+
+    const officialUrl = 'https://uc.edu.ph/lmcampus/';
+    const officialAbout = 'https://uc.edu.ph/about/';
+    final campusStage = switch (phase) {
+      HeritageNarrativePhase.nearby =>
+        'You are NEAR the campus, approximately '
+            '${(distanceMeters / 1000).toStringAsFixed(2)} km away. Do not say arrived.',
+      HeritageNarrativePhase.approaching =>
+        'You are APPROACHING the campus. '
+            'Do not say arrived.',
+      HeritageNarrativePhase.arrived =>
+        'GPS confirms you are NOW WITHIN '
+            'the campus area. Begin by saying You are now in UCLM, '
+            'in the target language. Do not say you are approaching.',
+    };
+    final prompt =
+        '''
+You are HeritageBot, a cultural education guide in Cebu, Philippines.
+Write a thoughtful and engaging AI-generated campus information article about
+${place.name}. This is an educational campus, not a monument or an approved
+Firestore heritage RAG source. Clearly label the text as AI-generated CAMPUS
+INFORMATION BASED ON OFFICIAL UNIVERSITY SOURCES, not a verified RAG story.
+
+ONLY use these source-supported facts:
+- University of Cebu Lapu-Lapu and Mandaue (UCLM) is at A.C. Cortes Avenue,
+  Barangay Looc, Mandaue City, Cebu, Philippines.
+- UCLM was opened in May 1995 as part of the University of Cebu system.
+- The University of Cebu campus website: $officialUrl
+- The University of Cebu system's official history: $officialAbout
+
+Visitor context: $campusStage
+For near/approaching, write a concise and exciting 100–160-word preview.
+For confirmed arrival, write a longer and engaging tour of 250–400 words
+only if supported by the facts below; otherwise give an honest shorter story.
+Explain why a campus can matter to Cebu's modern educational and community history;
+connect to student life, the city's growth and the importance of studying
+history responsibly. Clearly separate reflection from verifiable historical
+facts; NEVER invent student achievements, campus buildings, notable alumni,
+specific courses, events, or dates. If uncertain, omit the claim.
+Include a short 'Did you know?' section only about the well-supported
+May 1995 opening. End with a natural source line:
+$officialUrl
+
+Write ALL explanatory prose in ${preferredLanguage.storyInstruction}.
+Do not repeat any English translation. Proper campus names and URLs can stay
+unchanged. Do not write [H1] citation markers (those are reserved for
+verified Firestore knowledge-base documents).
+''';
+    final uri = Uri.parse(
+      'https://generativelanguage.googleapis.com/v1beta/models/'
+      '$geminiModel:generateContent',
+    );
+    try {
+      final result = await http
+          .post(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': geminiApiKey,
+            },
+            body: jsonEncode({
+              'contents': [
+                {
+                  'parts': [
+                    {'text': prompt},
+                  ],
+                },
+              ],
+              'generationConfig': {
+                'temperature': 0.25,
+                'maxOutputTokens': 1500,
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 35));
+      if (result.statusCode != 200) return fallback;
+      final decoded = jsonDecode(result.body);
+      final text = decoded['candidates']?[0]?['content']?['parts']?[0]?['text'];
+      if (text is! String || text.trim().length < 100) return fallback;
+      // The only explicitly allowed time-specific historical claim here is
+      // 1995; the linked official university pages are visible to visitors.
+      final cleaned = text.trim();
+      if (RegExp(r'\[H\d+\]').hasMatch(cleaned)) return fallback;
+      return NarrativeSourceFormatter.attach(
+        cleaned,
+        const <HistoricalContent>[],
+      );
+    } catch (error) {
+      debugPrint('Official campus AI information unavailable: $error');
+      return fallback;
     }
   }
 
@@ -1104,7 +1370,8 @@ class LocationService {
   Stream<Position> getLivePositionStream() {
     const locationSettings = LocationSettings(
       accuracy: LocationAccuracy.bestForNavigation,
-      distanceFilter: 3,
+      // Request accurate updates for a stable arrival check (not a 1 m gate).
+      distanceFilter: 5,
     );
 
     return Geolocator.getPositionStream(locationSettings: locationSettings);
@@ -1119,15 +1386,39 @@ class LocationService {
     );
   }
 
-  HeritagePlace nearestPlace(Position position) {
-    final sorted = [...heritagePlaces];
-
-    sorted.sort(
-      (a, b) =>
-          distanceToPlace(position, a).compareTo(distanceToPlace(position, b)),
+  /// Use the area edge for the arrival state. The stored map pin still serves
+  /// navigation routing, but standing on the other side of a large campus
+  /// must not leave the tourist stuck in the "approaching" state.
+  double distanceToSiteArea(Position position, HeritagePlace place) {
+    return HeritageArrivalPolicy.distanceToSiteAreaMeters(
+      siteId: place.id,
+      siteName: place.name,
+      visitorLatitude: position.latitude,
+      visitorLongitude: position.longitude,
+      centerLatitude: place.lat,
+      centerLongitude: place.lng,
     );
+  }
 
-    return sorted.first;
+  HeritagePlace nearestPlace(Position position) {
+    final sorted = [...activeHeritagePlaces];
+    // An active location whose site AREA contains the tourist takes priority
+    // over a different site with a closer center pin.
+    sorted.sort((a, b) {
+      final aEdge = distanceToSiteArea(position, a);
+      final bEdge = distanceToSiteArea(position, b);
+      final aInside = aEdge <= HeritageArrivalPolicy.arrivalRadiusMeters;
+      final bInside = bEdge <= HeritageArrivalPolicy.arrivalRadiusMeters;
+      if (aInside != bInside) return aInside ? -1 : 1;
+      final edgeOrder = aEdge.compareTo(bEdge);
+      if (edgeOrder != 0) return edgeOrder;
+      return distanceToPlace(
+        position,
+        a,
+      ).compareTo(distanceToPlace(position, b));
+    });
+    // The runtime app keeps at least one active site.
+    return sorted.isNotEmpty ? sorted.first : heritagePlaces.first;
   }
 }
 
@@ -1230,14 +1521,17 @@ class RoleLoadErrorScreen extends StatelessWidget {
                 'HeritageBot could not load your account role from Cloud Firestore. Check your internet connection and try again.',
           ),
           const SizedBox(height: 12),
-          Text(message, style: const TextStyle(color: AppColors.textMuted)),
+          HeritageLocalizedText(
+            message,
+            style: const TextStyle(color: AppColors.textMuted),
+          ),
           const SizedBox(height: 20),
           ElevatedButton.icon(
             onPressed: () async {
               await AuthService().logout();
             },
             icon: const Icon(Icons.logout_rounded),
-            label: const Text('Return to Login'),
+            label: const HeritageLocalizedText('Return to Login'),
             style: mainButtonStyle(),
           ),
         ],
@@ -1275,7 +1569,7 @@ class AccountStatusScreen extends StatelessWidget {
               await AuthService().logout();
             },
             icon: const Icon(Icons.logout_rounded),
-            label: const Text('Logout'),
+            label: const HeritageLocalizedText('Logout'),
             style: mainButtonStyle(),
           ),
         ],
@@ -1320,7 +1614,7 @@ class _RoleSetupScreenState extends State<RoleSetupScreen> {
     if (fullName.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Please enter your full name.'),
+          content: HeritageLocalizedText('Please enter your full name.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -1349,7 +1643,9 @@ class _RoleSetupScreenState extends State<RoleSetupScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          content: HeritageLocalizedText(
+            e.toString().replaceFirst('Exception: ', ''),
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -1393,11 +1689,11 @@ class _RoleSetupScreenState extends State<RoleSetupScreen> {
             items: const [
               DropdownMenuItem(
                 value: UserRoles.tourist,
-                child: Text('Tourist'),
+                child: HeritageLocalizedText('Tourist'),
               ),
               DropdownMenuItem(
                 value: UserRoles.communityContributor,
-                child: Text('Community Contributor'),
+                child: HeritageLocalizedText('Community Contributor'),
               ),
             ],
             onChanged: saving
@@ -1427,7 +1723,9 @@ class _RoleSetupScreenState extends State<RoleSetupScreen> {
                     ),
                   )
                 : const Icon(Icons.save_rounded),
-            label: Text(saving ? 'Saving...' : 'Save Account Type'),
+            label: HeritageLocalizedText(
+              saving ? 'Saving...' : 'Save Account Type',
+            ),
             style: mainButtonStyle(),
           ),
           const SizedBox(height: 10),
@@ -1438,7 +1736,7 @@ class _RoleSetupScreenState extends State<RoleSetupScreen> {
                     await AuthService().logout();
                   },
             icon: const Icon(Icons.logout_rounded),
-            label: const Text('Use Another Account'),
+            label: const HeritageLocalizedText('Use Another Account'),
           ),
         ],
       ),
@@ -1459,6 +1757,9 @@ class _ContributorDashboardScreenState
   final CommunitySubmissionService _submissionService =
       CommunitySubmissionService();
   final CommunityMediaService _mediaService = CommunityMediaService();
+  final ContributorNotificationService _notificationService =
+      ContributorNotificationService();
+  late final _notificationStream = _notificationService.watchMine();
 
   late Future<List<CommunitySubmission>> _submissionsFuture;
 
@@ -1506,18 +1807,18 @@ class _ContributorDashboardScreenState
       context: context,
       builder: (dialogContext) {
         return AlertDialog(
-          title: Text('Delete Submission?'),
-          content: Text(
+          title: HeritageLocalizedText('Delete Submission?'),
+          content: HeritageLocalizedText(
             'Delete "${submission.title}"? Only pending submissions can be deleted.',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(dialogContext, false),
-              child: Text('Cancel'),
+              child: HeritageLocalizedText('Cancel'),
             ),
             FilledButton(
               onPressed: () => Navigator.pop(dialogContext, true),
-              child: Text('Delete'),
+              child: HeritageLocalizedText('Delete'),
             ),
           ],
         );
@@ -1537,7 +1838,7 @@ class _ContributorDashboardScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Submission deleted.'),
+          content: HeritageLocalizedText('Submission deleted.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -1548,7 +1849,9 @@ class _ContributorDashboardScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceFirst('Bad state: ', '')),
+          content: HeritageLocalizedText(
+            e.toString().replaceFirst('Bad state: ', ''),
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -1576,12 +1879,30 @@ class _ContributorDashboardScreenState
           icon: Icons.groups_rounded,
         ),
         actions: [
-          IconButton(
-            tooltip: 'Refresh',
-            onPressed: _refresh,
-            icon: Icon(Icons.refresh_rounded),
+          StreamBuilder(
+            stream: _notificationStream,
+            builder: (context, snapshot) {
+              final unread =
+                  snapshot.data?.where((notice) => !notice.isRead).length ?? 0;
+              return IconButton(
+                tooltip: unread == 0
+                    ? 'Notifications'
+                    : '$unread unread review notifications',
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => const ContributorNotificationsScreen(),
+                  ),
+                ),
+                icon: unread == 0
+                    ? const Icon(Icons.notifications_none_rounded)
+                    : Badge.count(
+                        count: unread > 99 ? 99 : unread,
+                        child: const Icon(Icons.notifications_active_rounded),
+                      ),
+              );
+            },
           ),
-          SizedBox(width: 6),
+          const SizedBox(width: 6),
         ],
       ),
       floatingActionButtonLocation: FloatingActionButtonLocation.centerFloat,
@@ -1594,7 +1915,7 @@ class _ContributorDashboardScreenState
             heroTag: 'submit-community-story',
             onPressed: _openSubmitScreen,
             icon: Icon(Icons.add_rounded),
-            label: Text(
+            label: HeritageLocalizedText(
               'Submit Story',
               style: TextStyle(fontWeight: FontWeight.w900),
             ),
@@ -1631,7 +1952,7 @@ class _ContributorDashboardScreenState
                           'HeritageBot could not load your community story submissions from Cloud Firestore.',
                     ),
                     SizedBox(height: 12),
-                    Text(
+                    HeritageLocalizedText(
                       snapshot.error.toString(),
                       style: TextStyle(color: AppColors.textMuted),
                     ),
@@ -1678,7 +1999,7 @@ class _ContributorDashboardScreenState
                             color: AppColors.gold,
                           ),
                           SizedBox(height: 14),
-                          Text(
+                          HeritageLocalizedText(
                             'No Submissions Yet',
                             textAlign: TextAlign.center,
                             style: TextStyle(
@@ -1688,7 +2009,7 @@ class _ContributorDashboardScreenState
                             ),
                           ),
                           SizedBox(height: 8),
-                          Text(
+                          HeritageLocalizedText(
                             'Share your first local heritage story using the Submit Story button below.',
                             textAlign: TextAlign.center,
                             style: TextStyle(
@@ -1732,7 +2053,7 @@ class _ContributorDashboardScreenState
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                        Text(
+                                        HeritageLocalizedText(
                                           submission.title,
                                           style: TextStyle(
                                             fontSize: 17,
@@ -1741,7 +2062,7 @@ class _ContributorDashboardScreenState
                                           ),
                                         ),
                                         SizedBox(height: 4),
-                                        Text(
+                                        HeritageLocalizedText(
                                           submission.heritagePlaceName,
                                           style: TextStyle(
                                             fontWeight: FontWeight.w700,
@@ -1767,7 +2088,7 @@ class _ContributorDashboardScreenState
                                         ),
                                       ),
                                     ),
-                                    child: Text(
+                                    child: HeritageLocalizedText(
                                       CommunitySubmissionStatus.label(
                                         submission.status,
                                       ),
@@ -1781,7 +2102,7 @@ class _ContributorDashboardScreenState
                                 ],
                               ),
                               SizedBox(height: 12),
-                              Text(
+                              HeritageLocalizedText(
                                 StorySourceCodec.contentOnly(submission.story),
                                 maxLines: 5,
                                 overflow: TextOverflow.ellipsis,
@@ -1824,7 +2145,7 @@ class _ContributorDashboardScreenState
                                     borderRadius: BorderRadius.circular(14),
                                     border: Border.all(color: AppColors.line),
                                   ),
-                                  child: Text(
+                                  child: HeritageLocalizedText(
                                     'Admin Feedback: ${submission.adminFeedback}',
                                     style: TextStyle(
                                       color: AppColors.textPrimary,
@@ -1843,14 +2164,14 @@ class _ContributorDashboardScreenState
                                       onPressed: () =>
                                           _editSubmission(submission),
                                       icon: Icon(Icons.edit_rounded),
-                                      label: Text('Edit'),
+                                      label: HeritageLocalizedText('Edit'),
                                     ),
                                     SizedBox(width: 6),
                                     TextButton.icon(
                                       onPressed: () =>
                                           _deleteSubmission(submission),
                                       icon: Icon(Icons.delete_outline_rounded),
-                                      label: Text('Delete'),
+                                      label: HeritageLocalizedText('Delete'),
                                     ),
                                   ],
                                 ),
@@ -1948,7 +2269,10 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -2007,12 +2331,10 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
 
     final title = titleController.text.trim();
     final story = storyController.text.trim();
-    final reference = StorySource(
-      title: sourceTitleController.text.trim(),
-      url: sourceUrlController.text.trim(),
-      notes: sourceNotesController.text.trim(),
-    );
-    final sourceError = StorySourceCodec.validationError(reference);
+    final sourceUrl = sourceUrlController.text.trim();
+    // A contributor may submit a story with no source. If provided, the URL
+    // must still be HTTPS. Source-free stories remain pending for Admin review.
+    final sourceError = validateOptionalStorySourceUrl(sourceUrl);
     if (sourceError != null) {
       _showMessage(sourceError);
       return;
@@ -2068,7 +2390,7 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
         heritagePlaceId: place.id,
         heritagePlaceName: place.name,
         title: title,
-        story: StorySourceCodec.compose(story, reference),
+        story: composeStoryWithOptionalReference(story, sourceUrl),
         imageUrls: [...existingImageUrls, ...uploadedImages],
         videoUrls: [...existingVideoUrls, ...uploadedVideos],
       );
@@ -2077,7 +2399,7 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Pending submission updated.'),
+          content: HeritageLocalizedText('Pending submission updated.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -2131,7 +2453,10 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
                 .map(
                   (place) => DropdownMenuItem<String>(
                     value: place.id,
-                    child: Text(place.name, overflow: TextOverflow.ellipsis),
+                    child: HeritageLocalizedText(
+                      place.name,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 )
                 .toList(),
@@ -2147,7 +2472,10 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
             enabled: !saving,
             textCapitalization: TextCapitalization.sentences,
             decoration: inputDecoration(
-              label: 'Story Title',
+              label: translateUiText(
+                LanguageController.current.value.code,
+                'Story Title',
+              ),
               icon: Icons.title_rounded,
             ),
           ),
@@ -2159,45 +2487,40 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
             maxLines: 14,
             textCapitalization: TextCapitalization.sentences,
             decoration: inputDecoration(
-              label: 'Heritage Story',
+              label: translateUiText(
+                LanguageController.current.value.code,
+                'Heritage Story',
+              ),
               icon: Icons.history_edu_rounded,
             ).copyWith(alignLabelWithHint: true),
           ),
           const SizedBox(height: 18),
-          const SectionTitle(
-            title: 'Story References',
-            subtitle:
-                'Required: cite the publication, museum, official website, or oral-history interview.',
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: sourceTitleController,
-            enabled: !saving,
-            decoration: inputDecoration(
-              label: 'Source / Interviewee Name',
-              icon: Icons.menu_book_rounded,
+          SectionTitle(
+            title: translateUiText(
+              LanguageController.current.value.code,
+              'Story References',
+            ),
+            subtitle: translateUiText(
+              LanguageController.current.value.code,
+              'Optional: add an HTTPS historical source link. Stories without a link remain pending for administrator verification.',
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           TextField(
             controller: sourceUrlController,
             enabled: !saving,
             keyboardType: TextInputType.url,
-            decoration: inputDecoration(
-              label: 'Source URL (if published online)',
-              icon: Icons.link_rounded,
-            ),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: sourceNotesController,
-            enabled: !saving,
-            minLines: 2,
-            maxLines: 4,
-            decoration: inputDecoration(
-              label: 'Source Details / Oral Interview Date',
-              icon: Icons.notes_rounded,
-            ),
+            autocorrect: false,
+            decoration:
+                inputDecoration(
+                  label: translateUiText(
+                    LanguageController.current.value.code,
+                    'Source URL (optional)',
+                  ),
+                  icon: Icons.link_rounded,
+                ).copyWith(
+                  hintText: 'https://museum-or-official-source.example/page',
+                ),
           ),
           const SizedBox(height: 18),
           const SectionTitle(
@@ -2268,8 +2591,8 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
                   Icons.video_file_rounded,
                   color: AppColors.brown,
                 ),
-                title: const Text('Attached Video'),
-                subtitle: Text(
+                title: const HeritageLocalizedText('Attached Video'),
+                subtitle: HeritageLocalizedText(
                   url,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -2305,7 +2628,7 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
                 child: OutlinedButton.icon(
                   onPressed: saving ? null : _pickEditPhotos,
                   icon: const Icon(Icons.add_photo_alternate_rounded),
-                  label: const Text('Add Photos'),
+                  label: const HeritageLocalizedText('Add Photos'),
                 ),
               ),
               const SizedBox(width: 8),
@@ -2313,14 +2636,14 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
                 child: OutlinedButton.icon(
                   onPressed: saving ? null : _pickEditVideo,
                   icon: const Icon(Icons.video_library_rounded),
-                  label: const Text('Add Video'),
+                  label: const HeritageLocalizedText('Add Video'),
                 ),
               ),
             ],
           ),
           if (uploadStatus.isNotEmpty) ...[
             const SizedBox(height: 8),
-            Text(
+            HeritageLocalizedText(
               uploadStatus,
               style: const TextStyle(
                 color: AppColors.brown,
@@ -2348,7 +2671,7 @@ class _EditCommunityStoryScreenState extends State<EditCommunityStoryScreen> {
                     ),
                   )
                 : const Icon(Icons.save_rounded),
-            label: Text(saving ? 'Saving...' : 'Save Changes'),
+            label: HeritageLocalizedText(saving ? 'Saving...' : 'Save Changes'),
             style: mainButtonStyle(),
           ),
         ],
@@ -2370,7 +2693,7 @@ class _AttachmentCount extends StatelessWidget {
       children: [
         Icon(icon, size: 18, color: AppColors.brown),
         const SizedBox(width: 5),
-        Text(
+        HeritageLocalizedText(
           label,
           style: const TextStyle(
             fontWeight: FontWeight.w800,
@@ -2516,12 +2839,10 @@ class _SubmitCommunityStoryScreenState
 
     final title = titleController.text.trim();
     final story = storyController.text.trim();
-    final reference = StorySource(
-      title: sourceTitleController.text.trim(),
-      url: sourceUrlController.text.trim(),
-      notes: sourceNotesController.text.trim(),
-    );
-    final sourceError = StorySourceCodec.validationError(reference);
+    final sourceUrl = sourceUrlController.text.trim();
+    // A contributor may submit a story with no source. If provided, the URL
+    // must still be HTTPS. Source-free stories remain pending for Admin review.
+    final sourceError = validateOptionalStorySourceUrl(sourceUrl);
     if (sourceError != null) {
       _showMessage(sourceError);
       return;
@@ -2603,7 +2924,7 @@ class _SubmitCommunityStoryScreenState
         heritagePlaceId: place.id,
         heritagePlaceName: place.name,
         title: title,
-        story: StorySourceCodec.compose(story, reference),
+        story: composeStoryWithOptionalReference(story, sourceUrl),
         imageUrls: imageUrls,
         videoUrls: videoUrls,
       );
@@ -2612,7 +2933,9 @@ class _SubmitCommunityStoryScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Heritage story submitted for administrator review.'),
+          content: HeritageLocalizedText(
+            'Heritage story submitted for administrator review.',
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -2645,7 +2968,10 @@ class _SubmitCommunityStoryScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -2678,7 +3004,10 @@ class _SubmitCommunityStoryScreenState
                 .map(
                   (place) => DropdownMenuItem<String>(
                     value: place.id,
-                    child: Text(place.name, overflow: TextOverflow.ellipsis),
+                    child: HeritageLocalizedText(
+                      place.name,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 )
                 .toList(),
@@ -2694,7 +3023,10 @@ class _SubmitCommunityStoryScreenState
             enabled: !submitting,
             textCapitalization: TextCapitalization.sentences,
             decoration: inputDecoration(
-              label: 'Story Title',
+              label: translateUiText(
+                LanguageController.current.value.code,
+                'Story Title',
+              ),
               icon: Icons.title_rounded,
             ),
           ),
@@ -2707,7 +3039,10 @@ class _SubmitCommunityStoryScreenState
             textCapitalization: TextCapitalization.sentences,
             decoration:
                 inputDecoration(
-                  label: 'Heritage Story',
+                  label: translateUiText(
+                    LanguageController.current.value.code,
+                    'Heritage Story',
+                  ),
                   icon: Icons.history_edu_rounded,
                 ).copyWith(
                   alignLabelWithHint: true,
@@ -2716,40 +3051,32 @@ class _SubmitCommunityStoryScreenState
                 ),
           ),
           const SizedBox(height: 18),
-          const SectionTitle(
-            title: 'Story References',
-            subtitle:
-                'Cite where the story came from. For an oral history, name the interviewee and give enough details to verify it.',
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: sourceTitleController,
-            enabled: !submitting,
-            decoration: inputDecoration(
-              label: 'Source / Interviewee Name',
-              icon: Icons.menu_book_rounded,
+          SectionTitle(
+            title: translateUiText(
+              LanguageController.current.value.code,
+              'Story References',
+            ),
+            subtitle: translateUiText(
+              LanguageController.current.value.code,
+              'Optional: add an HTTPS historical source link. Stories without a link remain pending for administrator verification.',
             ),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           TextField(
             controller: sourceUrlController,
             enabled: !submitting,
             keyboardType: TextInputType.url,
-            decoration: inputDecoration(
-              label: 'Source URL (if published online)',
-              icon: Icons.link_rounded,
-            ),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: sourceNotesController,
-            enabled: !submitting,
-            minLines: 2,
-            maxLines: 4,
-            decoration: inputDecoration(
-              label: 'Source Details / Oral Interview Date',
-              icon: Icons.notes_rounded,
-            ),
+            autocorrect: false,
+            decoration:
+                inputDecoration(
+                  label: translateUiText(
+                    LanguageController.current.value.code,
+                    'Source URL (optional)',
+                  ),
+                  icon: Icons.link_rounded,
+                ).copyWith(
+                  hintText: 'https://museum-or-official-source.example/page',
+                ),
           ),
           const SizedBox(height: 18),
           const SectionTitle(
@@ -2764,7 +3091,7 @@ class _SubmitCommunityStoryScreenState
                 child: OutlinedButton.icon(
                   onPressed: submitting ? null : _pickPhotos,
                   icon: const Icon(Icons.add_photo_alternate_rounded),
-                  label: Text(
+                  label: HeritageLocalizedText(
                     'Photos (${selectedImages.length}/${CommunityMediaService.maxImages})',
                   ),
                 ),
@@ -2774,7 +3101,7 @@ class _SubmitCommunityStoryScreenState
                 child: OutlinedButton.icon(
                   onPressed: submitting ? null : _pickVideo,
                   icon: const Icon(Icons.video_library_rounded),
-                  label: Text(
+                  label: HeritageLocalizedText(
                     'Videos (${selectedVideos.length}/${CommunityMediaService.maxVideos})',
                   ),
                 ),
@@ -2846,7 +3173,7 @@ class _SubmitCommunityStoryScreenState
                     Icons.video_file_rounded,
                     color: AppColors.brown,
                   ),
-                  title: Text(
+                  title: HeritageLocalizedText(
                     selectedVideos[index].name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -2875,7 +3202,7 @@ class _SubmitCommunityStoryScreenState
             const SizedBox(height: 16),
             const LinearProgressIndicator(),
             const SizedBox(height: 8),
-            Text(
+            HeritageLocalizedText(
               uploadStatus,
               textAlign: TextAlign.center,
               style: const TextStyle(
@@ -2897,7 +3224,7 @@ class _SubmitCommunityStoryScreenState
                     ),
                   )
                 : const Icon(Icons.send_rounded),
-            label: Text(
+            label: HeritageLocalizedText(
               submitting ? 'Uploading & Submitting...' : 'Submit for Review',
             ),
             style: mainButtonStyle(),
@@ -3096,7 +3423,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                         'HeritageBot could not load community submissions from Cloud Firestore.',
                   ),
                   const SizedBox(height: 12),
-                  Text(
+                  HeritageLocalizedText(
                     snapshot.error.toString(),
                     style: const TextStyle(color: AppColors.textMuted),
                   ),
@@ -3162,7 +3489,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                   child: Row(
                     children: [
                       ChoiceChip(
-                        label: const Text('All'),
+                        label: const HeritageLocalizedText('All'),
                         selected: selectedFilter == 'all',
                         onSelected: (_) {
                           setState(() => selectedFilter = 'all');
@@ -3170,7 +3497,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ),
                       const SizedBox(width: 8),
                       ChoiceChip(
-                        label: const Text('Pending'),
+                        label: const HeritageLocalizedText('Pending'),
                         selected:
                             selectedFilter == CommunitySubmissionStatus.pending,
                         onSelected: (_) {
@@ -3182,7 +3509,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ),
                       const SizedBox(width: 8),
                       ChoiceChip(
-                        label: const Text('Approved'),
+                        label: const HeritageLocalizedText('Approved'),
                         selected:
                             selectedFilter ==
                             CommunitySubmissionStatus.approved,
@@ -3195,7 +3522,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                       ),
                       const SizedBox(width: 8),
                       ChoiceChip(
-                        label: const Text('Rejected'),
+                        label: const HeritageLocalizedText('Rejected'),
                         selected:
                             selectedFilter ==
                             CommunitySubmissionStatus.rejected,
@@ -3242,7 +3569,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
-                                        Text(
+                                        HeritageLocalizedText(
                                           submission.title,
                                           style: const TextStyle(
                                             fontSize: 17,
@@ -3251,7 +3578,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                           ),
                                         ),
                                         const SizedBox(height: 4),
-                                        Text(
+                                        HeritageLocalizedText(
                                           submission.heritagePlaceName,
                                           style: const TextStyle(
                                             fontWeight: FontWeight.w700,
@@ -3276,7 +3603,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                     color: AppColors.textMuted,
                                   ),
                                   const SizedBox(width: 5),
-                                  Text(
+                                  HeritageLocalizedText(
                                     heritageBotTimestamp(
                                       submission.createdAtMillis,
                                     ),
@@ -3289,21 +3616,21 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                 ],
                               ),
                               const SizedBox(height: 10),
-                              Text(
+                              HeritageLocalizedText(
                                 'Contributor: ${submission.contributorName}',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w800,
                                 ),
                               ),
                               if (submission.contributorEmail.isNotEmpty)
-                                Text(
+                                HeritageLocalizedText(
                                   submission.contributorEmail,
                                   style: const TextStyle(
                                     color: AppColors.textMuted,
                                   ),
                                 ),
                               const SizedBox(height: 10),
-                              Text(
+                              HeritageLocalizedText(
                                 StorySourceCodec.contentOnly(submission.story),
                                 maxLines: 4,
                                 overflow: TextOverflow.ellipsis,
@@ -3319,7 +3646,7 @@ class _AdminDashboardScreenState extends State<AdminDashboardScreen> {
                                   color: AppColors.gold.withOpacity(0.18),
                                   borderRadius: BorderRadius.circular(999),
                                 ),
-                                child: Text(
+                                child: HeritageLocalizedText(
                                   CommunitySubmissionStatus.label(
                                     submission.status,
                                   ),
@@ -3413,7 +3740,9 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           const SnackBar(
-            content: Text('System settings saved successfully.'),
+            content: HeritageLocalizedText(
+              'System settings saved successfully.',
+            ),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -3423,7 +3752,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text('Could not save settings: $e'),
+            content: HeritageLocalizedText('Could not save settings: $e'),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -3453,7 +3782,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text(
+            content: HeritageLocalizedText(
               'Database backup created: ${result.fileName} '
               '(${result.recordCount} records).',
             ),
@@ -3466,7 +3795,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text('Database backup failed: $e'),
+            content: HeritageLocalizedText('Database backup failed: $e'),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -3510,7 +3839,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                 ),
                 const SizedBox(height: 12),
                 if (snapshot.error != null)
-                  Text(
+                  HeritageLocalizedText(
                     snapshot.error.toString(),
                     style: const TextStyle(color: AppColors.textMuted),
                   ),
@@ -3538,14 +3867,14 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                         Icons.people_alt_rounded,
                         color: AppColors.brown,
                       ),
-                      title: const Text(
+                      title: const HeritageLocalizedText(
                         'Manage Users',
                         style: TextStyle(
                           fontWeight: FontWeight.w900,
                           color: AppColors.textPrimary,
                         ),
                       ),
-                      subtitle: const Text(
+                      subtitle: const HeritageLocalizedText(
                         'Search users, view account details, and manage account status.',
                       ),
                       trailing: const Icon(Icons.chevron_right_rounded),
@@ -3564,14 +3893,14 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                         Icons.fact_check_rounded,
                         color: AppColors.brown,
                       ),
-                      title: const Text(
+                      title: const HeritageLocalizedText(
                         'Monitor AI Narratives',
                         style: TextStyle(
                           fontWeight: FontWeight.w900,
                           color: AppColors.textPrimary,
                         ),
                       ),
-                      subtitle: const Text(
+                      subtitle: const HeritageLocalizedText(
                         'Review generated AI narratives and their retrieved historical sources.',
                       ),
                       trailing: const Icon(Icons.chevron_right_rounded),
@@ -3599,7 +3928,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                           Icon(Icons.language_rounded, color: AppColors.brown),
                           SizedBox(width: 10),
                           Expanded(
-                            child: Text(
+                            child: HeritageLocalizedText(
                               'Language Settings',
                               style: TextStyle(
                                 fontSize: 18,
@@ -3611,7 +3940,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      const Text(
+                      const HeritageLocalizedText(
                         'Choose which languages are available to Tourist and Community Contributor accounts. English remains enabled as the system fallback.',
                         style: TextStyle(
                           color: AppColors.textMuted,
@@ -3624,13 +3953,17 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                           contentPadding: EdgeInsets.zero,
                           dense: true,
                           controlAffinity: ListTileControlAffinity.leading,
-                          title: Text(
+                          title: HeritageLocalizedText(
                             language.name,
                             style: const TextStyle(fontWeight: FontWeight.w800),
                           ),
                           subtitle: language.code == 'en'
-                              ? const Text('Required fallback language')
-                              : Text('Language code: ${language.code}'),
+                              ? const HeritageLocalizedText(
+                                  'Required fallback language',
+                                )
+                              : HeritageLocalizedText(
+                                  'Language code: ${language.code}',
+                                ),
                           value: _enabledLanguages.contains(language.code),
                           onChanged: language.code == 'en'
                               ? null
@@ -3660,14 +3993,14 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                     Icons.notifications_active_rounded,
                     color: AppColors.brown,
                   ),
-                  title: const Text(
+                  title: const HeritageLocalizedText(
                     'Notification Settings',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
                       color: AppColors.textPrimary,
                     ),
                   ),
-                  subtitle: const Text(
+                  subtitle: const HeritageLocalizedText(
                     'Master setting for HeritageBot account, contribution, and system notifications.',
                   ),
                   value: _notificationsEnabled,
@@ -3689,7 +4022,9 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                         ),
                       )
                     : const Icon(Icons.save_rounded),
-                label: Text(_saving ? 'Saving Settings...' : 'Save Settings'),
+                label: HeritageLocalizedText(
+                  _saving ? 'Saving Settings...' : 'Save Settings',
+                ),
                 style: mainButtonStyle(),
               ),
               const SizedBox(height: 22),
@@ -3704,7 +4039,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                           Icon(Icons.backup_rounded, color: AppColors.brown),
                           SizedBox(width: 10),
                           Expanded(
-                            child: Text(
+                            child: HeritageLocalizedText(
                               'Database Backup',
                               style: TextStyle(
                                 fontSize: 18,
@@ -3716,18 +4051,18 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                         ],
                       ),
                       const SizedBox(height: 10),
-                      Text(
+                      HeritageLocalizedText(
                         'Last Backup: ${_formatDate(settings.lastBackupAtMillis)}',
                         style: const TextStyle(fontWeight: FontWeight.w800),
                       ),
                       if (settings.lastBackupFileName.isNotEmpty) ...[
                         const SizedBox(height: 4),
-                        Text(
+                        HeritageLocalizedText(
                           settings.lastBackupFileName,
                           style: const TextStyle(color: AppColors.textMuted),
                         ),
                         const SizedBox(height: 3),
-                        Text(
+                        HeritageLocalizedText(
                           '${settings.lastBackupRecordCount} records included',
                           style: const TextStyle(color: AppColors.textMuted),
                         ),
@@ -3754,12 +4089,12 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                                 ),
                               )
                             : const Icon(Icons.backup_rounded),
-                        label: Text(
+                        label: HeritageLocalizedText(
                           _backingUp ? 'Creating Backup...' : 'Backup Database',
                         ),
                       ),
                       const SizedBox(height: 8),
-                      const Text(
+                      const HeritageLocalizedText(
                         'The JSON backup includes Firestore users, bookmarks, journal entries, heritage sites, community submissions, historical knowledge, AI narratives, and system settings.',
                         style: TextStyle(
                           color: AppColors.textMuted,
@@ -3777,7 +4112,7 @@ class _AdminSystemSettingsScreenState extends State<AdminSystemSettingsScreen> {
                 child: OutlinedButton.icon(
                   onPressed: () async => AuthService().logout(),
                   icon: const Icon(Icons.logout_rounded),
-                  label: const Text('Logout'),
+                  label: const HeritageLocalizedText('Logout'),
                 ),
               ),
             ],
@@ -3825,7 +4160,10 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -3959,16 +4297,18 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
         await showDialog<bool>(
           context: context,
           builder: (dialogContext) => AlertDialog(
-            title: const Text('Delete Historical Data?'),
-            content: Text('Delete "${item.title}" from the AI knowledge base?'),
+            title: const HeritageLocalizedText('Delete Historical Data?'),
+            content: HeritageLocalizedText(
+              'Delete "${item.title}" from the AI knowledge base?',
+            ),
             actions: [
               TextButton(
                 onPressed: () => Navigator.pop(dialogContext, false),
-                child: const Text('Cancel'),
+                child: const HeritageLocalizedText('Cancel'),
               ),
               FilledButton(
                 onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('Delete'),
+                child: const HeritageLocalizedText('Delete'),
               ),
             ],
           ),
@@ -4004,7 +4344,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
         children: [
           Icon(icon, color: AppColors.gold),
           const SizedBox(height: 8),
-          Text(
+          HeritageLocalizedText(
             '$value',
             style: const TextStyle(
               fontSize: 23,
@@ -4012,7 +4352,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
               color: AppColors.textPrimary,
             ),
           ),
-          Text(
+          HeritageLocalizedText(
             label,
             style: const TextStyle(
               fontWeight: FontWeight.w800,
@@ -4043,7 +4383,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: working ? null : () => _openEditor(),
         icon: const Icon(Icons.add_rounded),
-        label: const Text('Add Historical Data'),
+        label: const HeritageLocalizedText('Add Historical Data'),
       ),
       body: FutureBuilder<List<HistoricalContent>>(
         future: _contentFuture,
@@ -4063,7 +4403,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
                       'Publish the Step 17 Firestore rules, then refresh this screen.',
                 ),
                 const SizedBox(height: 10),
-                Text(snapshot.error.toString()),
+                HeritageLocalizedText(snapshot.error.toString()),
               ],
             );
           }
@@ -4117,14 +4457,18 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
               ElevatedButton.icon(
                 onPressed: working ? null : _initializeSiteFacts,
                 icon: const Icon(Icons.auto_awesome_rounded),
-                label: const Text('Initialize Current Site Facts'),
+                label: const HeritageLocalizedText(
+                  'Initialize Current Site Facts',
+                ),
                 style: mainButtonStyle(),
               ),
               const SizedBox(height: 8),
               OutlinedButton.icon(
                 onPressed: working ? null : _registerCitedReferences,
                 icon: const Icon(Icons.verified_rounded),
-                label: const Text('Register Cited Historical References'),
+                label: const HeritageLocalizedText(
+                  'Register Cited Historical References',
+                ),
               ),
               const SizedBox(height: 8),
               const InfoCard(
@@ -4142,7 +4486,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
               OutlinedButton.icon(
                 onPressed: working ? null : _updateKnowledgeBase,
                 icon: const Icon(Icons.sync_rounded),
-                label: const Text('Update Knowledge Base'),
+                label: const HeritageLocalizedText('Update Knowledge Base'),
               ),
               const SizedBox(height: 8),
               InfoCard(
@@ -4174,7 +4518,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
                           Row(
                             children: [
                               Expanded(
-                                child: Text(
+                                child: HeritageLocalizedText(
                                   item.title,
                                   style: const TextStyle(
                                     fontSize: 16,
@@ -4194,7 +4538,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
                             ],
                           ),
                           const SizedBox(height: 5),
-                          Text(
+                          HeritageLocalizedText(
                             item.siteName,
                             style: const TextStyle(
                               fontWeight: FontWeight.w800,
@@ -4202,14 +4546,14 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
                             ),
                           ),
                           const SizedBox(height: 8),
-                          Text(
+                          HeritageLocalizedText(
                             item.content,
                             maxLines: 4,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(height: 1.4),
                           ),
                           const SizedBox(height: 8),
-                          Text(
+                          HeritageLocalizedText(
                             'Source: ${item.sourceTitle}\n${item.sourceUrl.isEmpty ? 'No external source URL' : item.sourceUrl}',
                             style: const TextStyle(
                               fontSize: 12,
@@ -4218,7 +4562,7 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          Text(
+                          HeritageLocalizedText(
                             '${item.sourceType == 'community' ? 'Community source' : 'Curated source'} • '
                             '${item.isApproved ? 'Approved for RAG' : 'Not approved'} • '
                             '${item.hasEmbedding ? '${item.embedding.length}-dimension vector' : 'No vector'}',
@@ -4236,12 +4580,12 @@ class _AdminKnowledgeBaseScreenState extends State<AdminKnowledgeBaseScreen> {
                                     ? null
                                     : () => _openEditor(item: item),
                                 icon: const Icon(Icons.edit_rounded),
-                                label: const Text('Edit'),
+                                label: const HeritageLocalizedText('Edit'),
                               ),
                               TextButton.icon(
                                 onPressed: working ? null : () => _delete(item),
                                 icon: const Icon(Icons.delete_outline_rounded),
-                                label: const Text('Delete'),
+                                label: const HeritageLocalizedText('Delete'),
                               ),
                             ],
                           ),
@@ -4329,7 +4673,10 @@ class _HistoricalContentEditorScreenState
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -4420,8 +4767,10 @@ class _HistoricalContentEditorScreenState
             ),
             items: widget.sites
                 .map(
-                  (site) =>
-                      DropdownMenuItem(value: site.id, child: Text(site.name)),
+                  (site) => DropdownMenuItem(
+                    value: site.id,
+                    child: HeritageLocalizedText(site.name),
+                  ),
                 )
                 .toList(),
             onChanged: saving
@@ -4488,8 +4837,14 @@ class _HistoricalContentEditorScreenState
               icon: Icons.language_rounded,
             ),
             items: const [
-              DropdownMenuItem(value: 'en', child: Text('English')),
-              DropdownMenuItem(value: 'fil', child: Text('Filipino')),
+              DropdownMenuItem(
+                value: 'en',
+                child: HeritageLocalizedText('English'),
+              ),
+              DropdownMenuItem(
+                value: 'fil',
+                child: HeritageLocalizedText('Filipino'),
+              ),
             ],
             onChanged: saving
                 ? null
@@ -4502,11 +4857,11 @@ class _HistoricalContentEditorScreenState
           const SizedBox(height: 10),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text(
+            title: const HeritageLocalizedText(
               'Approved for RAG Retrieval',
               style: TextStyle(fontWeight: FontWeight.w900),
             ),
-            subtitle: const Text(
+            subtitle: const HeritageLocalizedText(
               'Only approved historical records can be retrieved as grounding context.',
             ),
             value: isApproved,
@@ -4529,7 +4884,7 @@ class _HistoricalContentEditorScreenState
                     ),
                   )
                 : const Icon(Icons.hub_rounded),
-            label: Text(
+            label: HeritageLocalizedText(
               saving ? 'Generating Embedding...' : 'Save & Generate Embedding',
             ),
             style: mainButtonStyle(),
@@ -4615,7 +4970,7 @@ class _AdminNarrativeMonitorScreenState
                   body: 'Publish the Step 17 Firestore rules, then refresh.',
                 ),
                 const SizedBox(height: 10),
-                Text(snapshot.error.toString()),
+                HeritageLocalizedText(snapshot.error.toString()),
               ],
             );
           }
@@ -4639,7 +4994,7 @@ class _AdminNarrativeMonitorScreenState
                 child: Row(
                   children: [
                     ChoiceChip(
-                      label: const Text('All'),
+                      label: const HeritageLocalizedText('All'),
                       selected: filter == 'all',
                       onSelected: (_) {
                         setState(() => filter = 'all');
@@ -4647,7 +5002,7 @@ class _AdminNarrativeMonitorScreenState
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
-                      label: const Text('Pending Review'),
+                      label: const HeritageLocalizedText('Pending Review'),
                       selected: filter == AiNarrativeReviewStatus.pendingReview,
                       onSelected: (_) {
                         setState(
@@ -4657,7 +5012,7 @@ class _AdminNarrativeMonitorScreenState
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
-                      label: const Text('Verified'),
+                      label: const HeritageLocalizedText('Verified'),
                       selected: filter == AiNarrativeReviewStatus.verified,
                       onSelected: (_) {
                         setState(
@@ -4667,7 +5022,7 @@ class _AdminNarrativeMonitorScreenState
                     ),
                     const SizedBox(width: 8),
                     ChoiceChip(
-                      label: const Text('Needs Review'),
+                      label: const HeritageLocalizedText('Needs Review'),
                       selected: filter == AiNarrativeReviewStatus.needsReview,
                       onSelected: (_) {
                         setState(
@@ -4704,14 +5059,14 @@ class _AdminNarrativeMonitorScreenState
                             : Icons.pending_actions_rounded,
                         color: AppColors.brown,
                       ),
-                      title: Text(
+                      title: HeritageLocalizedText(
                         record.siteName,
                         style: const TextStyle(
                           fontWeight: FontWeight.w900,
                           color: AppColors.textPrimary,
                         ),
                       ),
-                      subtitle: Text(
+                      subtitle: HeritageLocalizedText(
                         '${AiNarrativeReviewStatus.label(record.reviewStatus)} • '
                         '${record.retrievalMode == 'vector_rag' ? 'Vector RAG' : 'Fallback context'}\n'
                         '${record.narrative}',
@@ -4757,7 +5112,7 @@ class _AdminNarrativeReviewScreenState
     return showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text(title),
+        title: HeritageLocalizedText(title),
         content: TextField(
           controller: controller,
           minLines: 3,
@@ -4770,12 +5125,12 @@ class _AdminNarrativeReviewScreenState
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Cancel'),
+            child: const HeritageLocalizedText('Cancel'),
           ),
           FilledButton(
             onPressed: () =>
                 Navigator.pop(dialogContext, controller.text.trim()),
-            child: const Text('Save Review'),
+            child: const HeritageLocalizedText('Save Review'),
           ),
         ],
       ),
@@ -4808,7 +5163,7 @@ class _AdminNarrativeReviewScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
+          content: HeritageLocalizedText(
             status == AiNarrativeReviewStatus.verified
                 ? 'Narrative marked Verified.'
                 : 'Narrative marked Needs Review.',
@@ -4823,7 +5178,7 @@ class _AdminNarrativeReviewScreenState
 
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.toString())));
+      ).showSnackBar(SnackBar(content: HeritageLocalizedText(e.toString())));
     } finally {
       if (mounted) {
         setState(() => saving = false);
@@ -4893,7 +5248,7 @@ class _AdminNarrativeReviewScreenState
                 ? null
                 : () => _review(AiNarrativeReviewStatus.verified),
             icon: const Icon(Icons.verified_rounded),
-            label: const Text('Mark Verified'),
+            label: const HeritageLocalizedText('Mark Verified'),
             style: mainButtonStyle(),
           ),
           const SizedBox(height: 8),
@@ -4902,7 +5257,7 @@ class _AdminNarrativeReviewScreenState
                 ? null
                 : () => _review(AiNarrativeReviewStatus.needsReview),
             icon: const Icon(Icons.warning_amber_rounded),
-            label: const Text('Needs Review'),
+            label: const HeritageLocalizedText('Needs Review'),
           ),
         ],
       ),
@@ -4954,7 +5309,9 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           const SnackBar(
-            content: Text('HeritageBot PDF report generated successfully.'),
+            content: HeritageLocalizedText(
+              'HeritageBot PDF report generated successfully.',
+            ),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -4965,7 +5322,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text('Could not generate report: $e'),
+            content: HeritageLocalizedText('Could not generate report: $e'),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -4997,7 +5354,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
+                  HeritageLocalizedText(
                     value,
                     style: const TextStyle(
                       fontSize: 25,
@@ -5006,12 +5363,12 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
                     ),
                   ),
                   const SizedBox(height: 2),
-                  Text(
+                  HeritageLocalizedText(
                     label,
                     style: const TextStyle(fontWeight: FontWeight.w900),
                   ),
                   const SizedBox(height: 4),
-                  Text(
+                  HeritageLocalizedText(
                     subtitle,
                     style: const TextStyle(
                       color: AppColors.textMuted,
@@ -5042,7 +5399,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
           Row(
             children: [
               Expanded(
-                child: Text(
+                child: HeritageLocalizedText(
                   label,
                   style: const TextStyle(
                     fontWeight: FontWeight.w800,
@@ -5050,7 +5407,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
                   ),
                 ),
               ),
-              Text(
+              HeritageLocalizedText(
                 '$value',
                 style: const TextStyle(
                   fontWeight: FontWeight.w900,
@@ -5086,7 +5443,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
           CircleAvatar(
             radius: 16,
             backgroundColor: AppColors.gold.withOpacity(0.20),
-            child: Text(
+            child: HeritageLocalizedText(
               '$rank',
               style: const TextStyle(
                 fontWeight: FontWeight.w900,
@@ -5096,7 +5453,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Text(
+            child: HeritageLocalizedText(
               label,
               style: const TextStyle(
                 fontWeight: FontWeight.w800,
@@ -5104,7 +5461,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
               ),
             ),
           ),
-          Text(
+          HeritageLocalizedText(
             '$value $suffix',
             style: const TextStyle(
               fontWeight: FontWeight.w900,
@@ -5127,7 +5484,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
+            HeritageLocalizedText(
               title,
               style: const TextStyle(
                 fontSize: 18,
@@ -5136,7 +5493,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
               ),
             ),
             const SizedBox(height: 4),
-            Text(
+            HeritageLocalizedText(
               subtitle,
               style: const TextStyle(color: AppColors.textMuted, height: 1.35),
             ),
@@ -5192,7 +5549,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
                   ),
                   if (snapshot.hasError) ...[
                     const SizedBox(height: 10),
-                    Text(
+                    HeritageLocalizedText(
                       snapshot.error.toString(),
                       style: const TextStyle(color: AppColors.textMuted),
                     ),
@@ -5355,7 +5712,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
                       'Registered heritage sites ranked by tracked detail-page views. Tracking begins with Step 20.',
                   children: analytics.topViewedSites.isEmpty
                       ? const [
-                          Text(
+                          HeritageLocalizedText(
                             'No site-view activity has been recorded yet.',
                             style: TextStyle(color: AppColors.textMuted),
                           ),
@@ -5376,7 +5733,7 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
                       'Registered heritage sites ranked by current user bookmarks.',
                   children: analytics.topBookmarkedSites.isEmpty
                       ? const [
-                          Text(
+                          HeritageLocalizedText(
                             'No heritage-site bookmarks are available yet.',
                             style: TextStyle(color: AppColors.textMuted),
                           ),
@@ -5410,14 +5767,14 @@ class _AdminAnalyticsScreenState extends State<AdminAnalyticsScreen> {
                             Icons.picture_as_pdf_rounded,
                             color: AppColors.brown,
                           ),
-                    title: const Text(
+                    title: const HeritageLocalizedText(
                       'Generate PDF Report',
                       style: TextStyle(
                         fontWeight: FontWeight.w900,
                         color: AppColors.textPrimary,
                       ),
                     ),
-                    subtitle: Text(
+                    subtitle: HeritageLocalizedText(
                       _generatingReport
                           ? 'Building the current HeritageBot system report...'
                           : 'Create the current administrator PDF report.',
@@ -5517,7 +5874,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
     required VoidCallback onTap,
   }) {
     return ChoiceChip(
-      label: Text(label),
+      label: HeritageLocalizedText(label),
       selected: selected,
       onSelected: (_) => onTap(),
     );
@@ -5566,7 +5923,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                         'HeritageBot could not load user accounts from Cloud Firestore.',
                   ),
                   const SizedBox(height: 10),
-                  Text(
+                  HeritageLocalizedText(
                     snapshot.error.toString(),
                     style: const TextStyle(color: AppColors.textMuted),
                   ),
@@ -5645,7 +6002,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                       ),
                 ),
                 const SizedBox(height: 14),
-                const Text(
+                const HeritageLocalizedText(
                   'Role',
                   style: TextStyle(
                     fontWeight: FontWeight.w900,
@@ -5695,7 +6052,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                const Text(
+                const HeritageLocalizedText(
                   'Account Status',
                   style: TextStyle(
                     fontWeight: FontWeight.w900,
@@ -5758,7 +6115,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                             color: AppColors.brown,
                           ),
                         ),
-                        title: Text(
+                        title: HeritageLocalizedText(
                           profile.fullName.trim().isEmpty
                               ? 'HeritageBot User'
                               : profile.fullName,
@@ -5769,7 +6126,7 @@ class _AdminUsersScreenState extends State<AdminUsersScreen> {
                         ),
                         subtitle: Padding(
                           padding: const EdgeInsets.only(top: 5),
-                          child: Text(
+                          child: HeritageLocalizedText(
                             '${profile.email}\n'
                             '${UserRoles.label(profile.role)} • '
                             '${profile.accountStatus.toUpperCase()}',
@@ -5833,7 +6190,10 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -5854,8 +6214,8 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
           context: context,
           builder: (dialogContext) {
             return AlertDialog(
-              title: Text('$action Account?'),
-              content: Text(
+              title: HeritageLocalizedText('$action Account?'),
+              content: HeritageLocalizedText(
                 status == 'suspended'
                     ? 'Suspend ${profile.fullName}? The user will be blocked from HeritageBot after the account status is refreshed.'
                     : 'Reactivate ${profile.fullName}? The user will regain access to HeritageBot.',
@@ -5863,11 +6223,11 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.pop(dialogContext, false),
-                  child: const Text('Cancel'),
+                  child: const HeritageLocalizedText('Cancel'),
                 ),
                 FilledButton(
                   onPressed: () => Navigator.pop(dialogContext, true),
-                  child: Text(action),
+                  child: HeritageLocalizedText(action),
                 ),
               ],
             );
@@ -5922,7 +6282,7 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                HeritageLocalizedText(
                   label,
                   style: const TextStyle(
                     fontSize: 12,
@@ -5931,7 +6291,7 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
                   ),
                 ),
                 const SizedBox(height: 3),
-                Text(
+                HeritageLocalizedText(
                   value.trim().isEmpty ? 'Not available' : value,
                   style: const TextStyle(
                     fontSize: 16,
@@ -6025,14 +6385,18 @@ class _AdminUserDetailScreenState extends State<AdminUserDetailScreen> {
               ElevatedButton.icon(
                 onPressed: saving ? null : () => _setStatus('suspended'),
                 icon: const Icon(Icons.person_off_rounded),
-                label: Text(saving ? 'Updating...' : 'Suspend Account'),
+                label: HeritageLocalizedText(
+                  saving ? 'Updating...' : 'Suspend Account',
+                ),
                 style: mainButtonStyle(),
               )
             else
               ElevatedButton.icon(
                 onPressed: saving ? null : () => _setStatus('active'),
                 icon: const Icon(Icons.person_add_alt_1_rounded),
-                label: Text(saving ? 'Updating...' : 'Reactivate Account'),
+                label: HeritageLocalizedText(
+                  saving ? 'Updating...' : 'Reactivate Account',
+                ),
                 style: mainButtonStyle(),
               ),
           ],
@@ -6077,7 +6441,10 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -6146,8 +6513,8 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
           context: context,
           builder: (dialogContext) {
             return AlertDialog(
-              title: const Text('Delete Heritage Site?'),
-              content: Text(
+              title: const HeritageLocalizedText('Delete Heritage Site?'),
+              content: HeritageLocalizedText(
                 'Delete "${site.name}" from Firestore? '
                 'Existing community submissions will keep their saved site name, '
                 'but this site will no longer be available for new selections.',
@@ -6155,11 +6522,11 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
               actions: [
                 TextButton(
                   onPressed: () => Navigator.pop(dialogContext, false),
-                  child: const Text('Cancel'),
+                  child: const HeritageLocalizedText('Cancel'),
                 ),
                 FilledButton(
                   onPressed: () => Navigator.pop(dialogContext, true),
-                  child: const Text('Delete'),
+                  child: const HeritageLocalizedText('Delete'),
                 ),
               ],
             );
@@ -6193,7 +6560,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
         color: AppColors.gold.withOpacity(0.18),
         borderRadius: BorderRadius.circular(999),
       ),
-      child: Text(
+      child: HeritageLocalizedText(
         site.isTesting ? 'TEST SITE' : 'OFFICIAL',
         style: const TextStyle(
           fontSize: 11,
@@ -6223,7 +6590,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: () => _openEditor(),
         icon: const Icon(Icons.add_location_alt_rounded),
-        label: const Text('Add Site'),
+        label: const HeritageLocalizedText('Add Site'),
       ),
       body: RefreshIndicator(
         onRefresh: _refresh,
@@ -6252,7 +6619,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                         'Check that the Step 10 Firestore rules were published.',
                   ),
                   const SizedBox(height: 10),
-                  Text(
+                  HeritageLocalizedText(
                     snapshot.error.toString(),
                     style: const TextStyle(color: AppColors.textMuted),
                   ),
@@ -6292,7 +6659,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                             ),
                           )
                         : const Icon(Icons.cloud_upload_rounded),
-                    label: Text(
+                    label: HeritageLocalizedText(
                       initializing
                           ? 'Initializing...'
                           : 'Initialize Current 4 Sites',
@@ -6327,7 +6694,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
-                                  child: Text(
+                                  child: HeritageLocalizedText(
                                     site.name,
                                     style: const TextStyle(
                                       fontSize: 17,
@@ -6340,7 +6707,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                               ],
                             ),
                             const SizedBox(height: 8),
-                            Text(
+                            HeritageLocalizedText(
                               site.location,
                               style: const TextStyle(
                                 color: AppColors.textMuted,
@@ -6348,7 +6715,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                               ),
                             ),
                             const SizedBox(height: 5),
-                            Text(
+                            HeritageLocalizedText(
                               'Lat ${site.lat.toStringAsFixed(5)} • '
                               'Lng ${site.lng.toStringAsFixed(5)} • '
                               'Radius ${site.detectionRadiusMeters.toStringAsFixed(0)} m',
@@ -6358,7 +6725,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                               ),
                             ),
                             const SizedBox(height: 10),
-                            Text(
+                            HeritageLocalizedText(
                               site.historicalFacts,
                               maxLines: 3,
                               overflow: TextOverflow.ellipsis,
@@ -6367,11 +6734,11 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                             const SizedBox(height: 8),
                             SwitchListTile(
                               contentPadding: EdgeInsets.zero,
-                              title: const Text(
+                              title: const HeritageLocalizedText(
                                 'Active in HeritageBot',
                                 style: TextStyle(fontWeight: FontWeight.w800),
                               ),
-                              subtitle: Text(
+                              subtitle: HeritageLocalizedText(
                                 site.isActive
                                     ? 'Shown in the active site list.'
                                     : 'Hidden from tourist/contributor site features.',
@@ -6385,7 +6752,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                                 TextButton.icon(
                                   onPressed: () => _openEditor(site: site),
                                   icon: const Icon(Icons.edit_rounded),
-                                  label: const Text('Edit'),
+                                  label: const HeritageLocalizedText('Edit'),
                                 ),
                                 const SizedBox(width: 6),
                                 TextButton.icon(
@@ -6393,7 +6760,7 @@ class _AdminHeritageSitesScreenState extends State<AdminHeritageSitesScreen> {
                                   icon: const Icon(
                                     Icons.delete_outline_rounded,
                                   ),
-                                  label: const Text('Delete'),
+                                  label: const HeritageLocalizedText('Delete'),
                                 ),
                               ],
                             ),
@@ -6499,7 +6866,10 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(content: Text(message), behavior: SnackBarBehavior.floating),
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
       );
   }
 
@@ -6661,7 +7031,7 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
+          content: HeritageLocalizedText(
             isEditing ? 'Heritage site updated.' : 'Heritage site added.',
           ),
           behavior: SnackBarBehavior.floating,
@@ -6721,7 +7091,7 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
           SectionTitle(
             title: isEditing ? 'Edit Site Information' : 'New Heritage Site',
             subtitle:
-                'These values are stored in Cloud Firestore and used by HeritageBot.',
+                'These values are stored in Cloud Firestore. Automatic arrival popups require a separate precise 1-meter GPS check.',
           ),
           const SizedBox(height: 18),
           _field(
@@ -6873,7 +7243,7 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
           OutlinedButton.icon(
             onPressed: saving ? null : _pickSitePhotos,
             icon: const Icon(Icons.add_photo_alternate_rounded),
-            label: const Text('Add Heritage Photos'),
+            label: const HeritageLocalizedText('Add Heritage Photos'),
           ),
           const SizedBox(height: 8),
           if (selectedSiteVideo != null)
@@ -6887,11 +7257,13 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
           OutlinedButton.icon(
             onPressed: saving ? null : _pickSiteVideo,
             icon: const Icon(Icons.video_library_rounded),
-            label: const Text('Select / Replace Heritage Video'),
+            label: const HeritageLocalizedText(
+              'Select / Replace Heritage Video',
+            ),
           ),
           if (uploadStatus.isNotEmpty) ...[
             const SizedBox(height: 10),
-            Text(
+            HeritageLocalizedText(
               uploadStatus,
               style: const TextStyle(
                 color: AppColors.brown,
@@ -6902,11 +7274,11 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
           const SizedBox(height: 12),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text(
+            title: const HeritageLocalizedText(
               'Testing Site',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            subtitle: const Text(
+            subtitle: const HeritageLocalizedText(
               'Enable only for development locations such as UCLM.',
             ),
             value: isTesting,
@@ -6918,11 +7290,11 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
           ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
-            title: const Text(
+            title: const HeritageLocalizedText(
               'Active',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            subtitle: const Text(
+            subtitle: const HeritageLocalizedText(
               'Active sites appear in HeritageBot site features.',
             ),
             value: isActive,
@@ -6945,7 +7317,9 @@ class _HeritageSiteEditorScreenState extends State<HeritageSiteEditorScreen> {
                     ),
                   )
                 : const Icon(Icons.save_rounded),
-            label: Text(saving ? 'Saving...' : 'Save Heritage Site'),
+            label: HeritageLocalizedText(
+              saving ? 'Saving...' : 'Save Heritage Site',
+            ),
             style: mainButtonStyle(),
           ),
         ],
@@ -6980,7 +7354,7 @@ class _AdminSummaryChip extends StatelessWidget {
         children: [
           Icon(icon, color: const Color(0xFF97591D)),
           const SizedBox(width: 8),
-          Text(
+          HeritageLocalizedText(
             '$label: $count',
             style: const TextStyle(
               fontWeight: FontWeight.w900,
@@ -7026,6 +7400,13 @@ class _AdminReviewSubmissionScreenState
       );
       return;
     }
+    if (geminiApiKey.isEmpty) {
+      setState(
+        () => factCheckError =
+            'Gemini API key was not included in this APK. Rebuild with GEMINI_API_KEY.',
+      );
+      return;
+    }
     setState(() {
       checkingFacts = true;
       factCheckError = null;
@@ -7047,7 +7428,14 @@ class _AdminReviewSubmissionScreenState
           );
       if (mounted) setState(() => factReport = report);
     } catch (error) {
-      if (mounted) setState(() => factCheckError = error.toString());
+      if (mounted) {
+        setState(
+          () => factCheckError =
+              'Fact checking could not be completed. Verify the internet connection, '
+              'Gemini permissions, and approved AI Knowledge Base entries. '
+              'No automatic approval was made.\n${error.toString()}',
+        );
+      }
     } finally {
       if (mounted) setState(() => checkingFacts = false);
     }
@@ -7075,7 +7463,7 @@ class _AdminReviewSubmissionScreenState
       if (source == null || StorySourceCodec.validationError(source) != null) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text(
+            content: HeritageLocalizedText(
               'Cannot approve a story without a complete reference. Ask the contributor to edit it.',
             ),
           ),
@@ -7085,7 +7473,7 @@ class _AdminReviewSubmissionScreenState
       if (factReport == null || !evidenceReviewed) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text(
+            content: HeritageLocalizedText(
               'Run the AI fact checker and confirm you reviewed the original evidence first.',
             ),
           ),
@@ -7095,7 +7483,7 @@ class _AdminReviewSubmissionScreenState
       if (factReport!.verdict == 'contradicted') {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text(
+            content: HeritageLocalizedText(
               'Potential contradiction found. Resolve it before approval.',
             ),
           ),
@@ -7106,7 +7494,7 @@ class _AdminReviewSubmissionScreenState
     if (status == CommunitySubmissionStatus.rejected && feedback.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text(
+          content: HeritageLocalizedText(
             'Please provide feedback explaining why the submission was rejected.',
           ),
           behavior: SnackBarBehavior.floating,
@@ -7131,7 +7519,7 @@ class _AdminReviewSubmissionScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
+          content: HeritageLocalizedText(
             status == CommunitySubmissionStatus.approved
                 ? 'Community story approved.'
                 : 'Community story rejected.',
@@ -7146,7 +7534,9 @@ class _AdminReviewSubmissionScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          content: HeritageLocalizedText(
+            e.toString().replaceFirst('Exception: ', ''),
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -7161,18 +7551,18 @@ class _AdminReviewSubmissionScreenState
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: const Text('Delete Community Submission?'),
-        content: const Text(
+        title: const HeritageLocalizedText('Delete Community Submission?'),
+        content: const HeritageLocalizedText(
           'This permanently removes the selected test or incorrect community story from Firestore. This action cannot be undone.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Cancel'),
+            child: const HeritageLocalizedText('Cancel'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Delete'),
+            child: const HeritageLocalizedText('Delete'),
           ),
         ],
       ),
@@ -7189,7 +7579,7 @@ class _AdminReviewSubmissionScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Community submission deleted.'),
+          content: HeritageLocalizedText('Community submission deleted.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -7200,7 +7590,9 @@ class _AdminReviewSubmissionScreenState
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          content: HeritageLocalizedText(
+            e.toString().replaceFirst('Exception: ', ''),
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -7252,7 +7644,7 @@ class _AdminReviewSubmissionScreenState
               borderRadius: BorderRadius.circular(18),
               border: Border.all(color: AppColors.line),
             ),
-            child: Text(
+            child: HeritageLocalizedText(
               StorySourceCodec.contentOnly(submission.story),
               style: const TextStyle(
                 fontSize: 16,
@@ -7269,6 +7661,43 @@ class _AdminReviewSubmissionScreenState
               StorySourceCodec.extract(submission.story),
             ),
           ),
+          if (Uri.tryParse(
+                StorySourceCodec.extract(submission.story)?.url ?? '',
+              )?.scheme ==
+              'https')
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: OutlinedButton.icon(
+                icon: const Icon(Icons.open_in_new_rounded),
+                label: const HeritageLocalizedText(
+                  'Open contributor source (unverified)',
+                ),
+                onPressed: () async {
+                  final source = StorySourceCodec.extract(
+                    submission.story,
+                  )?.url;
+                  final uri = Uri.tryParse(source ?? '');
+                  if (uri != null && uri.scheme == 'https') {
+                    try {
+                      await launchUrl(
+                        uri,
+                        mode: LaunchMode.externalApplication,
+                      );
+                    } catch (_) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: HeritageLocalizedText(
+                              'Cannot open contributor URL.',
+                            ),
+                          ),
+                        );
+                      }
+                    }
+                  }
+                },
+              ),
+            ),
           const SizedBox(height: 12),
           const InfoCard(
             icon: Icons.info_outline_rounded,
@@ -7286,7 +7715,7 @@ class _AdminReviewSubmissionScreenState
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.fact_check_rounded),
-            label: Text(
+            label: HeritageLocalizedText(
               checkingFacts ? 'Fact-checking...' : 'Run AI Fact Checker',
             ),
           ),
@@ -7323,13 +7752,57 @@ class _AdminReviewSubmissionScreenState
             ),
             ...factReport!.evidence.asMap().entries.map(
               (e) => Padding(
-                padding: const EdgeInsets.only(bottom: 7),
-                child: InfoCard(
-                  icon: Icons.source_rounded,
-                  title: 'H${e.key + 1}: ${e.value.sourceTitle}',
-                  body: e.value.sourceUrl.isEmpty
-                      ? 'Curated record: ${e.value.title} (no external URL stored)'
-                      : '${e.value.title}\n${e.value.sourceUrl}',
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    InfoCard(
+                      icon: Icons.source_rounded,
+                      title: 'H${e.key + 1}: ${e.value.sourceTitle}',
+                      body: e.value.sourceUrl.isEmpty
+                          ? 'Curated record: ${e.value.title} (no external URL stored)'
+                          : '${e.value.title}\n${e.value.sourceUrl}',
+                    ),
+                    if (Uri.tryParse(e.value.sourceUrl)?.scheme == 'https')
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8, top: 4),
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                          label: const HeritageLocalizedText(
+                            'Open original evidence',
+                          ),
+                          onPressed: () async {
+                            final url = Uri.tryParse(e.value.sourceUrl);
+                            if (url == null || url.scheme != 'https') return;
+                            try {
+                              final opened = await launchUrl(
+                                url,
+                                mode: LaunchMode.externalApplication,
+                              );
+                              if (!opened && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: HeritageLocalizedText(
+                                      'Cannot open the source URL.',
+                                    ),
+                                  ),
+                                );
+                              }
+                            } catch (_) {
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: HeritageLocalizedText(
+                                      'Cannot open the source URL.',
+                                    ),
+                                  ),
+                                );
+                              }
+                            }
+                          },
+                        ),
+                      ),
+                  ],
                 ),
               ),
             ),
@@ -7338,10 +7811,10 @@ class _AdminReviewSubmissionScreenState
               onChanged: saving
                   ? null
                   : (v) => setState(() => evidenceReviewed = v ?? false),
-              title: const Text(
+              title: const HeritageLocalizedText(
                 'I independently reviewed the cited references and claims.',
               ),
-              subtitle: const Text(
+              subtitle: const HeritageLocalizedText(
                 'AI is advisory. Human review and final approval are required.',
               ),
               controlAffinity: ListTileControlAffinity.leading,
@@ -7438,7 +7911,7 @@ class _AdminReviewSubmissionScreenState
                       ? null
                       : () => _review(CommunitySubmissionStatus.rejected),
                   icon: const Icon(Icons.cancel_rounded),
-                  label: const Text('Reject'),
+                  label: const HeritageLocalizedText('Reject'),
                 ),
               ),
               const SizedBox(width: 12),
@@ -7457,7 +7930,9 @@ class _AdminReviewSubmissionScreenState
                           ),
                         )
                       : const Icon(Icons.check_circle_rounded),
-                  label: Text(saving ? 'Saving...' : 'Approve'),
+                  label: HeritageLocalizedText(
+                    saving ? 'Saving...' : 'Approve',
+                  ),
                   style: mainButtonStyle(),
                 ),
               ),
@@ -7469,7 +7944,9 @@ class _AdminReviewSubmissionScreenState
             child: OutlinedButton.icon(
               onPressed: saving ? null : _deleteSubmission,
               icon: const Icon(Icons.delete_forever_rounded),
-              label: const Text('Delete Incorrect/Test Submission'),
+              label: const HeritageLocalizedText(
+                'Delete Incorrect/Test Submission',
+              ),
               style: OutlinedButton.styleFrom(
                 foregroundColor: Colors.redAccent,
               ),
@@ -7571,7 +8048,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           preferredLanguage: selectedLanguageCode,
         );
 
-        await _languageService.savePreferredLanguageCode(selectedLanguageCode);
+        await LanguageController.setLanguageCode(selectedLanguageCode);
 
         if (!mounted) return;
 
@@ -7582,6 +8059,9 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
         );
       } else {
         await _auth.loginWithEmail(email, password);
+        // Authentication changes the account scope for saved language settings.
+        // Restore the signed-in account's language before displaying its pages.
+        await LanguageController.load();
       }
     } on FirebaseAuthException catch (e) {
       showMessage(e.message ?? t('authError'));
@@ -7652,7 +8132,9 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           role: selectedRole,
           preferredLanguage: selectedLanguageCode,
         );
-        await _languageService.savePreferredLanguageCode(selectedLanguageCode);
+        await LanguageController.setLanguageCode(selectedLanguageCode);
+      } else if (user != null) {
+        await LanguageController.load();
       }
     } on FacebookLinkEmailMismatchException catch (e) {
       showMessage(e.toString());
@@ -7707,7 +8189,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       SnackBar(
-        content: Text(text),
+        content: HeritageLocalizedText(text),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 3),
       ),
@@ -7798,7 +8280,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
             Icon(icon, size: 25),
             const SizedBox(width: 10),
             Flexible(
-              child: Text(
+              child: HeritageLocalizedText(
                 label,
                 overflow: TextOverflow.ellipsis,
                 maxLines: 1,
@@ -7863,7 +8345,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                 .map(
                   (language) => DropdownMenuItem<String>(
                     value: language.code,
-                    child: Text(
+                    child: HeritageLocalizedText(
                       language.name,
                       style: const TextStyle(
                         color: AppColors.textPrimary,
@@ -7915,10 +8397,13 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
           ),
         ),
         items: const [
-          DropdownMenuItem(value: UserRoles.tourist, child: Text('Tourist')),
+          DropdownMenuItem(
+            value: UserRoles.tourist,
+            child: HeritageLocalizedText('Tourist'),
+          ),
           DropdownMenuItem(
             value: UserRoles.communityContributor,
-            child: Text('Community Contributor'),
+            child: HeritageLocalizedText('Community Contributor'),
           ),
         ],
         onChanged: loading
@@ -7973,7 +8458,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                   child: HeritageBotLogo(size: 104, showName: false),
                 ),
               ),
-              const Text(
+              const HeritageLocalizedText(
                 'HeritageBot',
                 textAlign: TextAlign.center,
                 style: TextStyle(
@@ -7985,7 +8470,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                 ),
               ),
               const SizedBox(height: 10),
-              Text(
+              HeritageLocalizedText(
                 t('appSubtitle'),
                 textAlign: TextAlign.center,
                 style: const TextStyle(
@@ -8012,7 +8497,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                 ),
                 child: Column(
                   children: [
-                    Text(
+                    HeritageLocalizedText(
                       isSignup ? t('createAccount') : t('welcomeBack'),
                       textAlign: TextAlign.center,
                       style: const TextStyle(
@@ -8022,7 +8507,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                       ),
                     ),
                     const SizedBox(height: 6),
-                    Text(
+                    HeritageLocalizedText(
                       isSignup ? t('signupPrompt') : t('loginPrompt'),
                       textAlign: TextAlign.center,
                       style: const TextStyle(
@@ -8071,7 +8556,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                         alignment: Alignment.centerRight,
                         child: TextButton(
                           onPressed: loading ? null : forgotPassword,
-                          child: Text(
+                          child: HeritageLocalizedText(
                             t('forgotPassword'),
                             style: const TextStyle(
                               color: AppColors.brown,
@@ -8135,7 +8620,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                                   : Icons.login_rounded,
                             ),
                             const SizedBox(width: 10),
-                            Text(
+                            HeritageLocalizedText(
                               loading
                                   ? t('pleaseWait')
                                   : isSignup
@@ -8158,7 +8643,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                         ),
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Text(
+                          child: HeritageLocalizedText(
                             t('orContinueWith'),
                             style: const TextStyle(
                               color: AppColors.textMuted,
@@ -8178,12 +8663,6 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                       icon: Icons.g_mobiledata_rounded,
                       onPressed: loading ? null : googleLogin,
                     ),
-                    const SizedBox(height: 12),
-                    socialLoginButton(
-                      label: t('continueWithFacebook'),
-                      icon: Icons.facebook_rounded,
-                      onPressed: loading ? null : facebookLogin,
-                    ),
                     const SizedBox(height: 18),
                     TextButton(
                       onPressed: loading
@@ -8194,7 +8673,7 @@ class _LoginSignupScreenState extends State<LoginSignupScreen> {
                                 confirmPasswordController.clear();
                               });
                             },
-                      child: Text(
+                      child: HeritageLocalizedText(
                         isSignup ? t('alreadyHaveAccount') : t('noAccount'),
                         style: const TextStyle(
                           fontWeight: FontWeight.w900,
@@ -8284,7 +8763,10 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
 
   void showMessage(String text) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
+      SnackBar(
+        content: HeritageLocalizedText(text),
+        behavior: SnackBarBehavior.floating,
+      ),
     );
   }
 
@@ -8313,7 +8795,7 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                 color: AppColors.gold,
               ),
               const SizedBox(height: 18),
-              const Text(
+              const HeritageLocalizedText(
                 'Verify Your Email',
                 textAlign: TextAlign.center,
                 style: TextStyle(
@@ -8324,7 +8806,7 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              Text(
+              HeritageLocalizedText(
                 'A free verification link was sent to\n${widget.email}',
                 textAlign: TextAlign.center,
                 style: const TextStyle(
@@ -8364,7 +8846,7 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                       child: ElevatedButton.icon(
                         onPressed: loading ? null : checkVerification,
                         icon: const Icon(Icons.verified_rounded),
-                        label: Text(
+                        label: HeritageLocalizedText(
                           loading ? 'Checking...' : 'I Already Verified',
                         ),
                         style: ElevatedButton.styleFrom(
@@ -8384,13 +8866,13 @@ class _EmailVerificationScreenState extends State<EmailVerificationScreen> {
                     TextButton.icon(
                       onPressed: resending ? null : resendLink,
                       icon: const Icon(Icons.refresh_rounded),
-                      label: Text(
+                      label: HeritageLocalizedText(
                         resending ? 'Sending...' : 'Resend Verification Link',
                       ),
                     ),
                     TextButton(
                       onPressed: logout,
-                      child: const Text(
+                      child: const HeritageLocalizedText(
                         'Use another account',
                         style: TextStyle(
                           fontWeight: FontWeight.w800,
@@ -8514,7 +8996,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                         'HeritageBot could not load approved community stories from Cloud Firestore.',
                   ),
                   const SizedBox(height: 10),
-                  Text(
+                  HeritageLocalizedText(
                     snapshot.error.toString(),
                     style: const TextStyle(color: AppColors.textMuted),
                   ),
@@ -8627,7 +9109,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                       ),
                                       const SizedBox(width: 8),
                                       Expanded(
-                                        child: Text(
+                                        child: HeritageLocalizedText(
                                           story.title,
                                           style: const TextStyle(
                                             fontSize: 18,
@@ -8643,7 +9125,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                     ],
                                   ),
                                   const SizedBox(height: 6),
-                                  Text(
+                                  HeritageLocalizedText(
                                     story.heritagePlaceName,
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w800,
@@ -8651,7 +9133,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 8),
-                                  Text(
+                                  HeritageLocalizedText(
                                     'Shared by ${story.contributorName}',
                                     style: const TextStyle(
                                       color: AppColors.textMuted,
@@ -8659,7 +9141,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 4),
-                                  Text(
+                                  HeritageLocalizedText(
                                     'Approved ${heritageBotTimestamp(story.updatedAtMillis)}',
                                     style: const TextStyle(
                                       color: AppColors.textMuted,
@@ -8668,7 +9150,7 @@ class _CommunityStoriesScreenState extends State<CommunityStoriesScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 10),
-                                  Text(
+                                  HeritageLocalizedText(
                                     StorySourceCodec.contentOnly(story.story),
                                     maxLines: 4,
                                     overflow: TextOverflow.ellipsis,
@@ -8744,7 +9226,7 @@ class CommunityStoryDetailScreen extends StatelessWidget {
                 Icon(Icons.verified_rounded, size: 18, color: AppColors.brown),
                 SizedBox(width: 6),
                 Flexible(
-                  child: Text(
+                  child: HeritageLocalizedText(
                     'Approved Community Story',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
@@ -8778,7 +9260,7 @@ class CommunityStoryDetailScreen extends StatelessWidget {
               borderRadius: BorderRadius.circular(18),
               border: Border.all(color: AppColors.line),
             ),
-            child: Text(
+            child: HeritageLocalizedText(
               StorySourceCodec.contentOnly(story.story),
               style: const TextStyle(
                 fontSize: 16,
@@ -8905,14 +9387,14 @@ class _MainShellState extends State<MainShell> {
             icon: const Icon(Icons.map_rounded),
             label: appText(code, 'geolocation'),
           ),
-          const NavigationDestination(
-            icon: Icon(Icons.groups_rounded),
-            label: 'Stories',
+          NavigationDestination(
+            icon: const Icon(Icons.groups_rounded),
+            label: translateUiText(code, 'Stories'),
           ),
           if (isContributor)
-            const NavigationDestination(
-              icon: Icon(Icons.history_edu_rounded),
-              label: 'Contribute',
+            NavigationDestination(
+              icon: const Icon(Icons.history_edu_rounded),
+              label: translateUiText(code, 'Contribute'),
             )
           else
             NavigationDestination(
@@ -9236,7 +9718,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                           color: AppColors.brown,
                         ),
                         SizedBox(width: 8),
-                        Text(
+                        HeritageLocalizedText(
                           'Matching Heritage Sites',
                           style: TextStyle(
                             fontWeight: FontWeight.w900,
@@ -9255,11 +9737,11 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                             : Icons.account_balance_rounded,
                         color: AppColors.brown,
                       ),
-                      title: Text(
+                      title: HeritageLocalizedText(
                         site.name,
                         style: const TextStyle(fontWeight: FontWeight.w800),
                       ),
-                      subtitle: Text(site.location),
+                      subtitle: HeritageLocalizedText(site.location),
                       trailing: const Icon(Icons.north_east_rounded, size: 18),
                       onTap: () => _openRegisteredSite(site),
                     ),
@@ -9284,7 +9766,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                       ),
                     )
                   : const Icon(Icons.auto_awesome_rounded),
-              label: Text(
+              label: HeritageLocalizedText(
                 _searching
                     ? 'Discovering Heritage...'
                     : 'Search Any Location with AI',
@@ -9293,7 +9775,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
           ),
           if (typedQuery.length >= 2 && registeredSuggestions.isNotEmpty) ...[
             const SizedBox(height: 8),
-            Text(
+            HeritageLocalizedText(
               'Tap a matching HeritageBot site above, or use the AI button to search the typed place dynamically.',
               textAlign: TextAlign.center,
               style: TextStyle(
@@ -9330,7 +9812,7 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              const Text(
+                              const HeritageLocalizedText(
                                 'Search Area',
                                 style: TextStyle(
                                   fontWeight: FontWeight.w900,
@@ -9338,9 +9820,9 @@ class _HeritageSiteSearchScreenState extends State<HeritageSiteSearchScreen> {
                                 ),
                               ),
                               const SizedBox(height: 4),
-                              Text(result.resolvedLocation),
+                              HeritageLocalizedText(result.resolvedLocation),
                               const SizedBox(height: 8),
-                              Text(
+                              HeritageLocalizedText(
                                 '${result.places.length} heritage result${result.places.length == 1 ? '' : 's'} found',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w700,
@@ -9417,7 +9899,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
+                    HeritageLocalizedText(
                       place.name,
                       style: const TextStyle(
                         fontWeight: FontWeight.w900,
@@ -9426,7 +9908,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 4),
-                    Text(
+                    HeritageLocalizedText(
                       place.category,
                       style: const TextStyle(
                         fontWeight: FontWeight.w700,
@@ -9434,7 +9916,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 5),
-                    Text(place.location),
+                    HeritageLocalizedText(place.location),
                     const SizedBox(height: 9),
                     Row(
                       children: [
@@ -9445,7 +9927,7 @@ class _DynamicHeritageSearchCard extends StatelessWidget {
                         ),
                         const SizedBox(width: 5),
                         Expanded(
-                          child: Text(
+                          child: HeritageLocalizedText(
                             hasWikipedia
                                 ? 'External sources: OpenStreetMap + Wikipedia'
                                 : 'External source: OpenStreetMap',
@@ -9543,7 +10025,7 @@ class _DiscoveredHeritageDetailScreenState
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
         children: [
-          Text(
+          HeritageLocalizedText(
             place.name,
             style: const TextStyle(
               fontSize: 28,
@@ -9552,7 +10034,7 @@ class _DiscoveredHeritageDetailScreenState
             ),
           ),
           const SizedBox(height: 6),
-          Text(
+          HeritageLocalizedText(
             '${place.category} • ${place.location}',
             style: const TextStyle(
               fontSize: 16,
@@ -9585,7 +10067,7 @@ class _DiscoveredHeritageDetailScreenState
                 );
               },
               icon: const Icon(Icons.directions_walk_rounded),
-              label: const Text('Navigate Inside HeritageBot'),
+              label: const HeritageLocalizedText('Navigate Inside HeritageBot'),
               style: mainButtonStyle(),
             ),
           ),
@@ -9600,7 +10082,7 @@ class _DiscoveredHeritageDetailScreenState
                     children: [
                       Icon(Icons.auto_awesome_rounded, color: AppColors.brown),
                       SizedBox(width: 9),
-                      Text(
+                      HeritageLocalizedText(
                         'HeritageBot AI Explanation',
                         style: TextStyle(
                           fontWeight: FontWeight.w900,
@@ -9619,7 +10101,9 @@ class _DiscoveredHeritageDetailScreenState
                           children: [
                             CircularProgressIndicator(),
                             SizedBox(height: 12),
-                            Text('Preparing grounded heritage explanation...'),
+                            HeritageLocalizedText(
+                              'Preparing grounded heritage explanation...',
+                            ),
                           ],
                         ),
                       ),
@@ -9628,12 +10112,12 @@ class _DiscoveredHeritageDetailScreenState
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(_error!),
+                        HeritageLocalizedText(_error!),
                         const SizedBox(height: 12),
                         OutlinedButton.icon(
                           onPressed: _loadGuide,
                           icon: const Icon(Icons.refresh_rounded),
-                          label: const Text('Try Again'),
+                          label: const HeritageLocalizedText('Try Again'),
                         ),
                       ],
                     )
@@ -9653,7 +10137,7 @@ class _DiscoveredHeritageDetailScreenState
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text(
+                  const HeritageLocalizedText(
                     'Retrieved Source Information',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
@@ -9662,18 +10146,18 @@ class _DiscoveredHeritageDetailScreenState
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Text(
+                  HeritageLocalizedText(
                     'Coordinates: ${place.latitude.toStringAsFixed(6)}, ${place.longitude.toStringAsFixed(6)}',
                   ),
                   const SizedBox(height: 6),
-                  Text(
+                  HeritageLocalizedText(
                     place.sourceSummary.trim().isEmpty
                         ? 'No Wikipedia summary was retrieved for this result. HeritageBot will avoid inventing missing historical details.'
                         : place.sourceSummary,
                   ),
                   if (place.osmUrl.isNotEmpty) ...[
                     const SizedBox(height: 10),
-                    const Text(
+                    const HeritageLocalizedText(
                       'OpenStreetMap source:',
                       style: TextStyle(fontWeight: FontWeight.w800),
                     ),
@@ -9681,7 +10165,7 @@ class _DiscoveredHeritageDetailScreenState
                   ],
                   if (place.wikipediaUrl.isNotEmpty) ...[
                     const SizedBox(height: 10),
-                    const Text(
+                    const HeritageLocalizedText(
                       'Wikipedia source:',
                       style: TextStyle(fontWeight: FontWeight.w800),
                     ),
@@ -9731,10 +10215,15 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
   HeritageNavigationRoute? _route;
   DateTime? _lastRouteRequestAt;
 
+  HeritageTravelMode _travelMode = HeritageTravelMode.walking;
+  bool _followingUser = false;
+  Timer? _cameraAnimation;
   bool _loadingLocation = true;
   bool _loadingRoute = false;
   bool _arrivalNarrativeShown = false;
   bool _arrivalNoticeShown = false;
+  bool _approachNoticeShown = false;
+  String? _proximityMessage;
   String? _routeError;
 
   LatLng get _destination =>
@@ -9751,6 +10240,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
   @override
   void dispose() {
     _positionSubscription?.cancel();
+    _cameraAnimation?.cancel();
     super.dispose();
   }
 
@@ -9764,12 +10254,24 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
       final position = await _locationService.getCurrentPosition();
       if (!mounted) return;
 
+      if (position.accuracy > 150) {
+        setState(() {
+          _loadingLocation = false;
+          _routeError =
+              'GPS accuracy is currently ±${position.accuracy.round()} m. Move to an open area and retry location before navigating.';
+        });
+        return;
+      }
+
       setState(() {
         _currentPosition = position;
         _loadingLocation = false;
       });
 
+      // Opening the navigation screen never means the tourist has arrived.
+      // Show a route; arrival requires actively following + stable GPS fixes.
       await _loadRoute(position);
+      if (!mounted) return;
       await _positionSubscription?.cancel();
       _positionSubscription = _locationService.getLivePositionStream().listen(
         _handlePositionUpdate,
@@ -9777,7 +10279,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(
+              content: HeritageLocalizedText(
                 'Live navigation location error: ${error.toString()}',
               ),
             ),
@@ -9802,9 +10304,11 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
     });
 
     try {
-      final route = await _navigationService.buildPedestrianRoute(
+      final route = await _navigationService.buildRoute(
         start: LatLng(position.latitude, position.longitude),
         destination: _destination,
+        travelMode: _travelMode,
+        languageCode: LanguageController.current.value.code,
       );
 
       if (!mounted) return;
@@ -9817,7 +10321,8 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
       });
 
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || route.points.isEmpty) return;
+        if (!mounted || route.points.isEmpty || silent || _followingUser)
+          return;
         try {
           _mapController.fitCamera(
             CameraFit.bounds(
@@ -9839,26 +10344,73 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
   }
 
   void _handlePositionUpdate(Position position) {
-    if (!mounted) return;
+    // Reject coarse fixes instead of moving the user marker into the sea.
+    if (position.accuracy > 150) return;
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
 
     setState(() => _currentPosition = position);
+    if (_followingUser) _animateCameraFollow(position);
 
     final directDistance = _distanceToDestination(position);
     final registeredSite = widget.registeredSite;
-
-    if (registeredSite != null &&
-        directDistance <= registeredSite.detectionRadiusMeters &&
-        !_arrivalNarrativeShown) {
-      _arrivalNarrativeShown = true;
-      unawaited(_showArrivalNarrative(position, registeredSite));
-    } else if (registeredSite == null &&
-        directDistance <= 30 &&
+    final siteDistance = registeredSite == null
+        ? directDistance
+        : _locationService.distanceToSiteArea(position, registeredSite);
+    // The 20 km discovery radius is NEVER used for arrival.
+    // Tourists must explicitly start following the route first.
+    if (_followingUser &&
+        HeritageArrivalPolicy.isApproaching(siteDistance) &&
+        !_approachNoticeShown) {
+      _approachNoticeShown = true;
+      final message =
+          'You are approaching ${widget.destinationName}. '
+          '${_formatDistance(siteDistance)} from the site area. Follow the route to arrive.';
+      setState(() => _proximityMessage = message);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: HeritageLocalizedText(message),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+    if (registeredSite != null) {
+      if (_followingUser &&
+          heritageVisitTracker.observe(
+            siteId: registeredSite.id,
+            distanceMeters: siteDistance,
+            accuracyMeters: position.accuracy,
+          ) &&
+          !_arrivalNarrativeShown) {
+        _arrivalNarrativeShown = true;
+        setState(
+          () => _proximityMessage = registeredSite.id == 'uclm'
+              ? 'You are now in UCLM — ${registeredSite.name}.'
+              : 'You are now at ${registeredSite.name}.',
+        );
+        unawaited(_showArrivalNarrative(position, registeredSite));
+      } else if (siteDistance > HeritageArrivalPolicy.rearmDistanceMeters) {
+        heritageVisitTracker.observe(
+          siteId: registeredSite.id,
+          distanceMeters: siteDistance,
+          accuracyMeters: position.accuracy,
+        );
+        // A fresh physical visit may trigger an arrival narrative again.
+        _arrivalNarrativeShown = false;
+        _arrivalNoticeShown = false;
+        _approachNoticeShown = false;
+      }
+    } else if (_followingUser &&
+        HeritageArrivalPolicy.isArrived(
+          distanceMeters: directDistance,
+          accuracyMeters: position.accuracy,
+        ) &&
         !_arrivalNoticeShown) {
       _arrivalNoticeShown = true;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            'You have reached ${widget.destinationName}. This dynamically discovered place is not a registered HeritageBot geofence site.',
+          content: HeritageLocalizedText(
+            'You have arrived at ${widget.destinationName}. '
+            'This location is not registered as a verified heritage site.',
           ),
           behavior: SnackBarBehavior.floating,
         ),
@@ -9965,10 +10517,73 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
   void _centerOnUser() {
     final position = _currentPosition;
     if (position == null) return;
+    _animateCameraFollow(position);
+  }
 
+  /// Smooth GPS follow without a new dependency. Interpolates the viewport
+  /// for short GPS updates, cancelling the previous movement on new samples.
+  void _animateCameraFollow(Position position) {
+    _cameraAnimation?.cancel();
     try {
-      _mapController.move(LatLng(position.latitude, position.longitude), 17);
-    } catch (_) {}
+      final initial = _mapController.camera.center;
+      final startingZoom = _mapController.camera.zoom;
+      final destination = LatLng(position.latitude, position.longitude);
+      final destinationZoom = _travelMode == HeritageTravelMode.walking
+          ? 17.5
+          : 16.8;
+      var frame = 0;
+      _cameraAnimation = Timer.periodic(const Duration(milliseconds: 35), (
+        timer,
+      ) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        frame += 1;
+        final fraction = (frame / 12).clamp(0.0, 1.0).toDouble();
+        final eased = fraction * fraction * (3 - 2 * fraction);
+        try {
+          _mapController.move(
+            LatLng(
+              initial.latitude +
+                  (destination.latitude - initial.latitude) * eased,
+              initial.longitude +
+                  (destination.longitude - initial.longitude) * eased,
+            ),
+            startingZoom + (destinationZoom - startingZoom) * eased,
+          );
+        } catch (_) {
+          timer.cancel();
+        }
+        if (frame >= 12) timer.cancel();
+      });
+    } catch (_) {
+      /* Map not attached yet. Next GPS update will retry. */
+    }
+  }
+
+  void _toggleFollow() {
+    if (_currentPosition == null) return;
+    setState(() => _followingUser = !_followingUser);
+    if (_followingUser) {
+      _animateCameraFollow(_currentPosition!);
+      // Show the approaching state immediately if the tourist starts within
+      // 300 m; actual arrival still requires another accurate GPS reading.
+      _handlePositionUpdate(_currentPosition!);
+    }
+  }
+
+  Future<void> _changeTravelMode(HeritageTravelMode next) async {
+    if (_loadingRoute || next == _travelMode) return;
+    _cameraAnimation?.cancel();
+    setState(() {
+      _travelMode = next;
+      _followingUser = false;
+      _route = null;
+      _routeError = null;
+    });
+    final position = _currentPosition;
+    if (position != null) await _loadRoute(position);
   }
 
   void _fitWholeRoute() {
@@ -9990,17 +10605,29 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
     Position position,
     HeritagePlace site,
   ) async {
-    final distance = Geolocator.distanceBetween(
-      position.latitude,
-      position.longitude,
-      site.lat,
-      site.lng,
-    );
+    final distance = _locationService.distanceToSiteArea(position, site);
+
+    if (!HeritageArrivalPolicy.isArrived(
+      distanceMeters: distance,
+      accuracyMeters: position.accuracy,
+    )) {
+      _arrivalNarrativeShown = false;
+      return;
+    }
 
     final preferredLanguage = await _languageService.getPreferredLanguage();
     final entries = await _journalService.getEntriesByPlace(site.id);
 
-    if (!mounted) return;
+    if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return;
+    final latest = _currentPosition;
+    if (latest == null ||
+        !HeritageArrivalPolicy.isArrived(
+          distanceMeters: _locationService.distanceToSiteArea(latest, site),
+          accuracyMeters: latest.accuracy,
+        )) {
+      _arrivalNarrativeShown = false;
+      return;
+    }
 
     final storyFuture = _geminiStoryService.generateContextAwareStory(
       place: site,
@@ -10008,6 +10635,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
       speedMetersPerSecond: position.speed,
       memories: entries,
       preferredLanguage: preferredLanguage,
+      phase: HeritageNarrativePhase.arrived,
     );
 
     await showModalBottomSheet(
@@ -10022,69 +10650,86 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
           minChildSize: 0.45,
           maxChildSize: 0.97,
           builder: (context, controller) {
-            return ListView(
-              controller: controller,
-              padding: const EdgeInsets.all(20),
-              children: [
-                const Row(
-                  children: [
-                    Icon(Icons.flag_circle_rounded, color: AppColors.brown),
-                    SizedBox(width: 8),
-                    Text(
-                      'Heritage Site Reached',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w900,
-                        color: AppColors.textPrimary,
-                        fontSize: 18,
+            return SafeArea(
+              bottom: true,
+              child: ListView(
+                controller: controller,
+                padding: const EdgeInsets.fromLTRB(20, 20, 20, 48),
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.flag_circle_rounded, color: AppColors.brown),
+                      SizedBox(width: 8),
+                      HeritageLocalizedText(
+                        'Heritage Site Reached',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w900,
+                          color: AppColors.textPrimary,
+                          fontSize: 18,
+                        ),
                       ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  HeritageLocalizedText(
+                    site.id == 'uclm'
+                        ? 'You are now in UCLM — ${site.name}.'
+                        : 'You are now at ${site.name}.',
+                    style: const TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.brown,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  HeritageLocalizedText(
+                    site.name,
+                    style: const TextStyle(
+                      fontSize: 25,
+                      fontWeight: FontWeight.w900,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  HeritageLocalizedText(
+                    '${site.location} • ${_formatDistance(distance)} away',
+                    style: const TextStyle(
+                      color: AppColors.clay,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  NarrativeAutoPlaybackPanel(
+                    storyFuture: storyFuture,
+                    initialLanguage: preferredLanguage,
+                    showOfficialUclmLink: site.id == 'uclm',
+                  ),
+                  if (site.videoAsset != null) ...[
+                    const SizedBox(height: 14),
+                    HeritageVideoPlayer(
+                      title: site.videoTitle,
+                      assetPath: site.videoAsset!,
                     ),
                   ],
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  site.name,
-                  style: const TextStyle(
-                    fontSize: 25,
-                    fontWeight: FontWeight.w900,
-                    color: AppColors.textPrimary,
-                  ),
-                ),
-                const SizedBox(height: 5),
-                Text(
-                  '${site.location} • ${_formatDistance(distance)} away',
-                  style: const TextStyle(
-                    color: AppColors.clay,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                NarrativeAutoPlaybackPanel(
-                  storyFuture: storyFuture,
-                  initialLanguage: preferredLanguage,
-                ),
-                if (site.videoAsset != null) ...[
                   const SizedBox(height: 14),
-                  HeritageVideoPlayer(
-                    title: site.videoTitle,
-                    assetPath: site.videoAsset!,
+                  ElevatedButton.icon(
+                    onPressed: () {
+                      Navigator.pop(context);
+                      Navigator.push(
+                        this.context,
+                        MaterialPageRoute(
+                          builder: (_) => AddJournalScreen(place: site),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.add_rounded),
+                    label: HeritageLocalizedText(
+                      appText(preferredLanguage.code, 'addMemoryHere'),
+                    ),
+                    style: mainButtonStyle(),
                   ),
                 ],
-                const SizedBox(height: 14),
-                ElevatedButton.icon(
-                  onPressed: () {
-                    Navigator.pop(context);
-                    Navigator.push(
-                      this.context,
-                      MaterialPageRoute(
-                        builder: (_) => AddJournalScreen(place: site),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.add_rounded),
-                  label: Text(appText(preferredLanguage.code, 'addMemoryHere')),
-                  style: mainButtonStyle(),
-                ),
-              ],
+              ),
             );
           },
         );
@@ -10200,10 +10845,10 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                             ),
                             const SizedBox(width: 10),
                             Expanded(
-                              child: Text(
+                              child: HeritageLocalizedText(
                                 _loadingLocation
                                     ? 'Getting your current GPS location...'
-                                    : 'Calculating pedestrian route...',
+                                    : 'Calculating ${_travelMode.label.toLowerCase()} route...',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w800,
                                 ),
@@ -10228,7 +10873,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
               child: ListView(
                 padding: const EdgeInsets.fromLTRB(18, 16, 18, 32),
                 children: [
-                  Text(
+                  HeritageLocalizedText(
                     widget.destinationName,
                     style: const TextStyle(
                       fontSize: 22,
@@ -10237,13 +10882,100 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                     ),
                   ),
                   const SizedBox(height: 4),
-                  Text(
+                  HeritageLocalizedText(
                     widget.destinationLocation,
                     style: const TextStyle(
                       color: AppColors.clay,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
+                  const SizedBox(height: 12),
+                  const HeritageLocalizedText(
+                    'Travel mode',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w900,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 7),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      ChoiceChip(
+                        avatar: const Icon(
+                          Icons.directions_walk_rounded,
+                          size: 18,
+                        ),
+                        label: const HeritageLocalizedText('Walking'),
+                        selected: _travelMode == HeritageTravelMode.walking,
+                        onSelected: _loadingRoute
+                            ? null
+                            : (_) =>
+                                  _changeTravelMode(HeritageTravelMode.walking),
+                      ),
+                      ChoiceChip(
+                        avatar: const Icon(Icons.two_wheeler_rounded, size: 18),
+                        label: const HeritageLocalizedText('Motorcycle'),
+                        selected: _travelMode == HeritageTravelMode.motorcycle,
+                        onSelected: _loadingRoute
+                            ? null
+                            : (_) => _changeTravelMode(
+                                HeritageTravelMode.motorcycle,
+                              ),
+                      ),
+                      ChoiceChip(
+                        avatar: const Icon(
+                          Icons.directions_car_rounded,
+                          size: 18,
+                        ),
+                        label: const HeritageLocalizedText('Car'),
+                        selected: _travelMode == HeritageTravelMode.driving,
+                        onSelected: _loadingRoute
+                            ? null
+                            : (_) =>
+                                  _changeTravelMode(HeritageTravelMode.driving),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  ElevatedButton.icon(
+                    onPressed: position == null || route == null
+                        ? null
+                        : _toggleFollow,
+                    icon: Icon(
+                      _followingUser
+                          ? Icons.stop_circle_outlined
+                          : Icons.navigation_rounded,
+                    ),
+                    label: HeritageLocalizedText(
+                      _followingUser ? 'Stop Following' : 'Start Navigation',
+                    ),
+                    style: mainButtonStyle(),
+                  ),
+                  if (_proximityMessage != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: HeritageLocalizedText(
+                        _proximityMessage!,
+                        style: const TextStyle(
+                          color: AppColors.brown,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                  if (_followingUser)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 5),
+                      child: HeritageLocalizedText(
+                        'Live GPS follow is on. The map updates as you move.',
+                        style: TextStyle(
+                          color: AppColors.textMuted,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
                   const SizedBox(height: 12),
                   if (route != null)
                     Wrap(
@@ -10252,13 +10984,15 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                       children: [
                         Chip(
                           avatar: const Icon(Icons.route_rounded, size: 18),
-                          label: Text(
+                          label: HeritageLocalizedText(
                             '${route.distanceKm.toStringAsFixed(2)} km route',
                           ),
                         ),
                         Chip(
                           avatar: const Icon(Icons.schedule_rounded, size: 18),
-                          label: Text(_formatDuration(route.timeSeconds)),
+                          label: HeritageLocalizedText(
+                            _formatDuration(route.timeSeconds),
+                          ),
                         ),
                         if (directDistance != null)
                           Chip(
@@ -10266,7 +11000,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                               Icons.social_distance_rounded,
                               size: 18,
                             ),
-                            label: Text(
+                            label: HeritageLocalizedText(
                               '${_formatDistance(directDistance)} remaining',
                             ),
                           ),
@@ -10282,11 +11016,13 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                     ),
                     const SizedBox(height: 8),
                     ElevatedButton.icon(
-                      onPressed: position == null || _loadingRoute
+                      onPressed: _loadingRoute || _loadingLocation
                           ? null
-                          : () => _loadRoute(position),
+                          : () => position == null
+                                ? _startNavigation()
+                                : _loadRoute(position),
                       icon: const Icon(Icons.refresh_rounded),
-                      label: const Text('Retry Route'),
+                      label: const HeritageLocalizedText('Retry Route'),
                       style: mainButtonStyle(),
                     ),
                   ] else if (currentStep != null) ...[
@@ -10297,8 +11033,12 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Icon(
-                              Icons.directions_walk_rounded,
+                            Icon(
+                              _travelMode == HeritageTravelMode.walking
+                                  ? Icons.directions_walk_rounded
+                                  : _travelMode == HeritageTravelMode.motorcycle
+                                  ? Icons.two_wheeler_rounded
+                                  : Icons.directions_car_rounded,
                               color: AppColors.brown,
                               size: 28,
                             ),
@@ -10307,7 +11047,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text(
+                                  const HeritageLocalizedText(
                                     'Current Direction',
                                     style: TextStyle(
                                       fontWeight: FontWeight.w900,
@@ -10315,7 +11055,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 4),
-                                  Text(
+                                  HeritageLocalizedText(
                                     currentStep.instruction,
                                     style: const TextStyle(height: 1.4),
                                   ),
@@ -10329,8 +11069,8 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                   ],
                   if (route != null && route.steps.isNotEmpty) ...[
                     const SizedBox(height: 14),
-                    const Text(
-                      'Walking Directions',
+                    HeritageLocalizedText(
+                      '${_travelMode.label} Directions',
                       style: TextStyle(
                         fontSize: 17,
                         fontWeight: FontWeight.w900,
@@ -10348,7 +11088,7 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                           backgroundColor: AppColors.gold.withValues(
                             alpha: 0.28,
                           ),
-                          child: Text(
+                          child: HeritageLocalizedText(
                             '${entry.key + 1}',
                             style: const TextStyle(
                               fontSize: 11,
@@ -10357,21 +11097,21 @@ class _InAppNavigationScreenState extends State<InAppNavigationScreen> {
                             ),
                           ),
                         ),
-                        title: Text(
+                        title: HeritageLocalizedText(
                           step.instruction,
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
                         subtitle: step.distanceKm <= 0
                             ? null
-                            : Text(
+                            : HeritageLocalizedText(
                                 '${step.distanceKm.toStringAsFixed(2)} km • ${_formatDuration(step.timeSeconds)}',
                               ),
                       );
                     }),
                   ],
                   const SizedBox(height: 10),
-                  const Text(
-                    'Route guidance uses OpenStreetMap routing data inside HeritageBot. GPS accuracy and route availability depend on the device, internet connection, and available map data.',
+                  const HeritageLocalizedText(
+                    'Directions use Valhalla/OpenStreetMap routing data; follow-mode depends on live GPS. Check road signs and local restrictions. Never interact with the screen while driving.',
                     style: TextStyle(
                       fontSize: 11,
                       color: AppColors.textMuted,
@@ -10395,6 +11135,7 @@ class _HeritageSearchCard extends StatelessWidget {
   const _HeritageSearchCard({required this.site, required this.onTap});
 
   Future<String?> _thumbnailUrl() async {
+    if (site.id == 'uclm') return PlaceImageService.verifiedUclmPhotoUrl;
     if (site.imageUrls.isNotEmpty) {
       return site.imageUrls.first;
     }
@@ -10447,7 +11188,7 @@ class _HeritageSearchCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
+                    HeritageLocalizedText(
                       site.name,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -10468,7 +11209,7 @@ class _HeritageSearchCard extends StatelessWidget {
                         ),
                         const SizedBox(width: 5),
                         Expanded(
-                          child: Text(
+                          child: HeritageLocalizedText(
                             site.location,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
@@ -10483,7 +11224,7 @@ class _HeritageSearchCard extends StatelessWidget {
                     ),
                     if (site.isTesting) ...[
                       const SizedBox(height: 7),
-                      const Text(
+                      const HeritageLocalizedText(
                         'TEST SITE',
                         style: TextStyle(
                           color: AppColors.gold,
@@ -10554,6 +11295,13 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
   }
 
   Future<void> _loadHeroImage() async {
+    if (site.id == 'uclm') {
+      if (mounted)
+        setState(
+          () => _resolvedHeroImage = PlaceImageService.verifiedUclmPhotoUrl,
+        );
+      return;
+    }
     if (site.imageUrls.isNotEmpty) {
       _resolvedHeroImage = site.imageUrls.first;
       return;
@@ -10608,7 +11356,7 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text(
+            content: HeritageLocalizedText(
               newValue
                   ? '${site.name} added to bookmarks.'
                   : '${site.name} removed from bookmarks.',
@@ -10621,7 +11369,9 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(e.toString().replaceFirst('Exception: ', '')),
+          content: HeritageLocalizedText(
+            e.toString().replaceFirst('Exception: ', ''),
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -10636,16 +11386,16 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
       decoration: BoxDecoration(
-        color: AppColors.gold.withValues(alpha: 0.16),
+        color: Colors.black.withValues(alpha: 0.58),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: AppColors.gold.withValues(alpha: 0.30)),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.60)),
       ),
-      child: Text(
+      child: HeritageLocalizedText(
         site.isTesting ? 'TEST SITE' : 'OFFICIAL SITE',
         style: const TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w900,
-          color: AppColors.gold,
+          color: Colors.white,
         ),
       ),
     );
@@ -10654,9 +11404,17 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final videoAsset = site.videoAsset?.trim() ?? '';
-    final heroImage = site.imageUrls.isNotEmpty
+    final displaySiteImages = site.id == 'uclm'
+        ? <String>[PlaceImageService.verifiedUclmPhotoUrl]
+        : site.imageUrls;
+    final heroImage = site.id == 'uclm'
+        ? PlaceImageService.verifiedUclmPhotoUrl
+        : site.imageUrls.isNotEmpty
         ? site.imageUrls.first
-        : _resolvedHeroImage;
+        : (_resolvedHeroImage ??
+              (site.id == 'casa_gorordo'
+                  ? PlaceImageService.verifiedCasaGorordoPhotoUrl
+                  : null));
 
     return Scaffold(
       appBar: AppBar(
@@ -10666,7 +11424,7 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
           children: [
             HeritageBotLogo(size: 32, showName: false),
             SizedBox(width: 9),
-            Text('HeritageBot'),
+            HeritageLocalizedText('HeritageBot'),
           ],
         ),
         actions: [
@@ -10718,6 +11476,21 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                       heroImage,
                       fit: BoxFit.cover,
                       errorBuilder: (context, error, stackTrace) {
+                        if (site.id == 'casa_gorordo' &&
+                            heroImage !=
+                                PlaceImageService.verifiedCasaGorordoPhotoUrl) {
+                          return Image.network(
+                            PlaceImageService.verifiedCasaGorordoPhotoUrl,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, __, ___) => const Center(
+                              child: HeritageLocalizedText(
+                                'Casa Gorordo photo unavailable. Check your internet connection.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: AppColors.textPrimary),
+                              ),
+                            ),
+                          );
+                        }
                         return const DecoratedBox(
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
@@ -10777,10 +11550,16 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
                             Expanded(
-                              child: Text(
+                              child: HeritageLocalizedText(
                                 site.name,
                                 style: const TextStyle(
-                                  color: AppColors.textPrimary,
+                                  color: Colors.white,
+                                  shadows: [
+                                    Shadow(
+                                      color: Color(0xB8000000),
+                                      blurRadius: 7,
+                                    ),
+                                  ],
                                   fontSize: 26,
                                   height: 1.08,
                                   fontWeight: FontWeight.w900,
@@ -10798,17 +11577,23 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                             const Icon(
                               Icons.location_on_rounded,
                               size: 17,
-                              color: AppColors.gold,
+                              color: Colors.white,
                             ),
                             const SizedBox(width: 5),
                             Expanded(
-                              child: Text(
+                              child: HeritageLocalizedText(
                                 site.location,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  color: AppColors.textMuted,
+                                  color: Colors.white,
                                   fontWeight: FontWeight.w700,
+                                  shadows: [
+                                    Shadow(
+                                      color: Color(0xB8000000),
+                                      blurRadius: 6,
+                                    ),
+                                  ],
                                 ),
                               ),
                             ),
@@ -10843,7 +11628,7 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                       );
                     },
                     icon: const Icon(Icons.navigation_rounded),
-                    label: const Text('Navigate'),
+                    label: const HeritageLocalizedText('Navigate'),
                     style: mainButtonStyle(),
                   ),
                 ),
@@ -10858,7 +11643,7 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                           ? Icons.bookmark_remove_rounded
                           : Icons.bookmark_add_rounded,
                     ),
-                    label: Text(bookmarked ? 'Saved' : 'Save'),
+                    label: HeritageLocalizedText(bookmarked ? 'Saved' : 'Save'),
                   ),
                 ),
               ],
@@ -10868,24 +11653,24 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
               icon: Icons.place_rounded,
               title: 'Location & Geofence',
               body:
-                  '${site.location}\nLatitude: ${site.lat.toStringAsFixed(5)}\nLongitude: ${site.lng.toStringAsFixed(5)}\nNarrative trigger range: ${site.detectionRadiusMeters.toStringAsFixed(0)} meters',
+                  '${site.location}\nLatitude: ${site.lat.toStringAsFixed(5)}\nLongitude: ${site.lng.toStringAsFixed(5)}\nArrival popup radius: ${HeritageArrivalPolicy.arrivalRadiusMeters.toStringAsFixed(0)} meters (two accurate GPS readings required); discovery range: ${(HeritageArrivalPolicy.discoveryRadiusMeters / 1000).toStringAsFixed(0)} km',
             ),
-            InfoCard(
+            HeritageTranslatedInfoCard(
               icon: Icons.history_edu_rounded,
               title: 'Historical Information',
               body: site.historicalFacts,
             ),
-            InfoCard(
+            HeritageTranslatedInfoCard(
               icon: Icons.school_rounded,
               title: 'What You Can Learn',
               body: heritageLearningTakeaway(site),
             ),
-            InfoCard(
+            HeritageTranslatedInfoCard(
               icon: Icons.explore_rounded,
               title: 'Why Visit This Place',
               body: heritageVisitReason(site),
             ),
-            if (site.imageUrls.isNotEmpty) ...[
+            if (displaySiteImages.isNotEmpty) ...[
               const SizedBox(height: 10),
               const SectionTitle(
                 title: 'Heritage Photos',
@@ -10897,7 +11682,7 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                 height: 190,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
-                  itemCount: site.imageUrls.length,
+                  itemCount: displaySiteImages.length,
                   separatorBuilder: (_, __) => const SizedBox(width: 10),
                   itemBuilder: (context, index) {
                     return Container(
@@ -10908,7 +11693,7 @@ class _HeritageSiteDetailScreenState extends State<HeritageSiteDetailScreen> {
                         border: Border.all(color: AppColors.line),
                       ),
                       child: Image.network(
-                        site.imageUrls[index],
+                        displaySiteImages[index],
                         width: 250,
                         height: 190,
                         fit: BoxFit.cover,
@@ -11049,7 +11834,7 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
                         'Check that the Step 11 Firestore rules were published.',
                   ),
                   const SizedBox(height: 10),
-                  Text(
+                  HeritageLocalizedText(
                     snapshot.error.toString(),
                     style: const TextStyle(color: AppColors.textMuted),
                   ),
@@ -11074,7 +11859,10 @@ class _BookmarkedSitesScreenState extends State<BookmarkedSitesScreen> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(18, 18, 18, 40),
               children: [
-                const SectionTitle(title: 'Saved Heritage Sites'),
+                const SectionTitle(
+                  title: 'Saved Heritage Sites',
+                  subtitle: 'Review the heritage places you bookmarked.',
+                ),
                 const SizedBox(height: 16),
                 if (sites.isEmpty)
                   const InfoCard(
@@ -11126,7 +11914,7 @@ class HomeScreen extends StatelessWidget {
               children: [
                 HeritageBotLogo(size: 32, showName: false),
                 SizedBox(width: 11),
-                Text('HeritageBot'),
+                HeritageLocalizedText('HeritageBot'),
               ],
             ),
           ),
@@ -11139,17 +11927,15 @@ class HomeScreen extends StatelessWidget {
                   description: appText(code, 'homeIntro'),
                 ),
                 const SizedBox(height: 18),
-                const SectionTitle(
-                  title: 'Explore Cebu Heritage',
-                  subtitle:
-                      'Discover registered heritage sites, nearby locations, and detailed cultural information.',
+                SectionTitle(
+                  title: appText(code, 'exploreCebuHeritage'),
+                  subtitle: appText(code, 'exploreCebuSubtitle'),
                 ),
                 const SizedBox(height: 14),
                 HeritageActionCard(
                   icon: Icons.travel_explore_rounded,
-                  title: 'Explore Heritage by Location',
-                  subtitle:
-                      'Search heritage places, discover nearby sites, and open detailed cultural information.',
+                  title: appText(code, 'exploreByLocation'),
+                  subtitle: appText(code, 'exploreByLocationSubtitle'),
                   onTap: () {
                     Navigator.push(
                       context,
@@ -11223,7 +12009,7 @@ class HeritageVideoScreen extends StatelessWidget {
                   body: appText(code, 'noVideoBody'),
                 ),
               const SizedBox(height: 18),
-              InfoCard(
+              HeritageTranslatedInfoCard(
                 icon: Icons.info_rounded,
                 title: appText(code, 'verifiedFacts'),
                 body: place.historicalFacts,
@@ -11239,11 +12025,13 @@ class HeritageVideoScreen extends StatelessWidget {
 class NarrativeAutoPlaybackPanel extends StatefulWidget {
   final Future<String> storyFuture;
   final AppLanguage initialLanguage;
+  final bool showOfficialUclmLink;
 
   const NarrativeAutoPlaybackPanel({
     super.key,
     required this.storyFuture,
     required this.initialLanguage,
+    this.showOfficialUclmLink = false,
   });
 
   @override
@@ -11258,11 +12046,77 @@ class _NarrativeAutoPlaybackPanelState
   String? _story;
   String? _errorMessage;
   bool _loadingStory = true;
+  bool _translatingStory = false;
+  late AppLanguage _storyLanguage;
+  int _translationRevision = 0;
 
   @override
   void initState() {
     super.initState();
+    _storyLanguage = widget.initialLanguage;
+    LanguageController.current.addListener(_onLanguageChanged);
     _loadStory();
+  }
+
+  @override
+  void didUpdateWidget(covariant NarrativeAutoPlaybackPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.storyFuture != widget.storyFuture) {
+      _translationRevision++;
+      _storyLanguage = widget.initialLanguage;
+      setState(() {
+        _story = null;
+        _loadingStory = true;
+        _errorMessage = null;
+      });
+      _loadStory();
+    }
+  }
+
+  void _onLanguageChanged() {
+    if (!mounted) return;
+    setState(() {}); // Refresh all local headings and error messages.
+    unawaited(_translateLoadedStory());
+  }
+
+  Future<void> _translateLoadedStory() async {
+    final target = LanguageController.current.value;
+    final currentStory = _story;
+    if (currentStory == null || currentStory.isEmpty) return;
+    if (target.code == _storyLanguage.code) {
+      // Changing back to the original language cancels any pending request.
+      ++_translationRevision;
+      if (_translatingStory) setState(() => _translatingStory = false);
+      return;
+    }
+    final revision = ++_translationRevision;
+    final sourceLanguage = _storyLanguage;
+    setState(() => _translatingStory = true);
+    try {
+      final translated = await GeminiStoryService().translateNarrative(
+        narrative: currentStory,
+        sourceLanguage: sourceLanguage,
+        targetLanguage: target,
+      );
+      if (!mounted ||
+          revision != _translationRevision ||
+          LanguageController.current.value.code != target.code)
+        return;
+      await _audioService.stop();
+      setState(() {
+        _story = translated;
+        _storyLanguage = target;
+        _translatingStory = false;
+        _errorMessage = null;
+      });
+      unawaited(_playAutomatically(translated));
+    } catch (error) {
+      if (!mounted || revision != _translationRevision) return;
+      setState(() {
+        _translatingStory = false;
+        _errorMessage = appText(target.code, 'translationUnavailable');
+      });
+    }
   }
 
   Future<void> _loadStory() async {
@@ -11278,7 +12132,11 @@ class _NarrativeAutoPlaybackPanelState
       });
 
       if (story.trim().isNotEmpty) {
-        unawaited(_playAutomatically(story));
+        if (LanguageController.current.value.code != _storyLanguage.code) {
+          unawaited(_translateLoadedStory());
+        } else {
+          unawaited(_playAutomatically(story));
+        }
       }
     } catch (e) {
       if (!mounted) return;
@@ -11295,7 +12153,7 @@ class _NarrativeAutoPlaybackPanelState
       await _audioService.stop();
       await _audioService.speak(
         text: NarrativeSourceFormatter.storyOnly(story),
-        languageCode: widget.initialLanguage.code,
+        languageCode: _storyLanguage.code,
       );
     } catch (error) {
       debugPrint('Automatic narrative audio could not start: $error');
@@ -11304,6 +12162,8 @@ class _NarrativeAutoPlaybackPanelState
 
   @override
   void dispose() {
+    _translationRevision++;
+    LanguageController.current.removeListener(_onLanguageChanged);
     unawaited(_audioService.stop());
     super.dispose();
   }
@@ -11313,29 +12173,90 @@ class _NarrativeAutoPlaybackPanelState
     if (_loadingStory) {
       return InfoCard(
         icon: Icons.auto_awesome_rounded,
-        title: appText(widget.initialLanguage.code, 'generatingStory'),
-        body: appText(widget.initialLanguage.code, 'generatingStoryBody'),
+        title: appText(
+          LanguageController.current.value.code,
+          'generatingStory',
+        ),
+        body: appText(
+          LanguageController.current.value.code,
+          'generatingStoryBody',
+        ),
       );
     }
 
     if (_story == null || _story!.trim().isEmpty) {
       return InfoCard(
         icon: Icons.error_outline_rounded,
-        title: 'Narrative Unavailable',
-        body: _errorMessage ?? 'HeritageBot could not load the narrative.',
+        title: appText(
+          LanguageController.current.value.code,
+          'narrativeUnavailable',
+        ),
+        body:
+            _errorMessage ??
+            appText(
+              LanguageController.current.value.code,
+              'narrativeLoadFailed',
+            ),
       );
     }
 
+    final code = LanguageController.current.value.code;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (_translatingStory)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 10),
+            child: LinearProgressIndicator(),
+          ),
+        if (_errorMessage != null)
+          InfoCard(
+            icon: Icons.translate_rounded,
+            title: appText(code, 'translationUnavailable'),
+            body: appText(code, 'translationUnavailable'),
+          ),
         InfoCard(
           icon: Icons.auto_awesome_rounded,
-          title: appText(widget.initialLanguage.code, 'contextStoryTitle'),
-          body: NarrativeSourceFormatter.storyOnly(_story!),
+          title: appText(code, 'contextStoryTitle'),
+          // Do not show the old-language narrative while a translation runs.
+          body: _translatingStory
+              ? appText(code, 'translatingContent')
+              : NarrativeSourceFormatter.storyOnly(_story!),
         ),
         const SizedBox(height: 12),
-        NarrativeReferenceLinks(narrative: _story!),
+        // Avoid showing a misleading empty RAG-reference card for the
+        // official UCLM campus profile (which is not a generated RAG story).
+        if (!(widget.showOfficialUclmLink &&
+            NarrativeSourceFormatter.clickableReferences(_story!).isEmpty))
+          NarrativeReferenceLinks(
+            narrative: _story!,
+            languageCode: LanguageController.current.value.code,
+          ),
+        if (widget.showOfficialUclmLink) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.open_in_new_rounded),
+            label: const HeritageLocalizedText(
+              'View official UCLM campus information',
+            ),
+            onPressed: () async {
+              final uri = Uri.parse('https://uc.edu.ph/lmcampus/');
+              final opened = await launchUrl(
+                uri,
+                mode: LaunchMode.externalApplication,
+              );
+              if (!opened && context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: HeritageLocalizedText(
+                      'Could not open the official website.',
+                    ),
+                  ),
+                );
+              }
+            },
+          ),
+        ],
       ],
     );
   }
@@ -11365,8 +12286,8 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
 
   bool loading = false;
   bool popupIsOpen = false;
-  // Narrate once per entry, re-armed only after leaving the site's geofence.
-  final Set<String> _alreadyNarrated = <String>{};
+  // Nearby previews are shown once per site per screen session.
+  final Set<String> _nearbyPreviewShown = <String>{};
 
   @override
   void initState() {
@@ -11384,7 +12305,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     if (!widget.isActive) {
       positionSubscription?.cancel();
       positionSubscription = null;
-      _alreadyNarrated.clear();
+      // Keep preview history when switching tabs to prevent repeated popups.
       // No new dialog can be opened after switching tabs.
     } else {
       startLiveTracking();
@@ -11397,16 +12318,9 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     super.dispose();
   }
 
-  /// UCLM is a temporary testing location. Its approximate campus coverage
-  /// is intentionally larger than a single marker. Calibrate with real GPS
-  /// readings before field deployment. Heritage sites retain their configured
-  /// (administrator-managed) detection radius.
-  double _effectiveRadius(HeritagePlace place) {
-    if (place.id == 'uclm' && place.detectionRadiusMeters < 220) {
-      return 220;
-    }
-    return place.detectionRadiusMeters;
-  }
+  /// Nearby discoveries and arrival confirmations use separate distances.
+  double _effectiveRadius(HeritagePlace place) =>
+      HeritageArrivalPolicy.discoveryRadiusMeters;
 
   Future<void> startLiveTracking() async {
     if (!mounted || !widget.isActive) return;
@@ -11436,7 +12350,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
+          content: HeritageLocalizedText(
             "${appText(LanguageController.current.value.code, 'failedLocation')}: ${e.toString().replaceFirst('Exception: ', '')}",
           ),
         ),
@@ -11456,15 +12370,20 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
         !widget.isActive ||
         !(ModalRoute.of(context)?.isCurrent ?? true))
       return;
+    if (!position.accuracy.isFinite || position.accuracy > 150) return;
     final place = locationService.nearestPlace(position);
-    final distance = locationService.distanceToPlace(position, place);
+    final distance = locationService.distanceToSiteArea(position, place);
     final radius = _effectiveRadius(place);
 
-    // Re-arm any previously visited site after the tourist truly leaves it.
+    // Reset shared arrival state after actually leaving the site.
     for (final site in heritagePlaces) {
-      final siteDistance = locationService.distanceToPlace(position, site);
-      if (siteDistance > _effectiveRadius(site) * 1.25) {
-        _alreadyNarrated.remove(site.id);
+      final siteDistance = locationService.distanceToSiteArea(position, site);
+      if (siteDistance > HeritageArrivalPolicy.rearmDistanceMeters) {
+        heritageVisitTracker.observe(
+          siteId: site.id,
+          distanceMeters: siteDistance,
+          accuracyMeters: position.accuracy,
+        );
       }
     }
 
@@ -11480,33 +12399,64 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
       mapController.move(LatLng(position.latitude, position.longitude), 17);
     } catch (_) {}
 
-    if (distance <= radius) {
-      if (!popupIsOpen && !_alreadyNarrated.contains(place.id)) {
-        _alreadyNarrated.add(place.id);
+    // A nearby popup must not consume an arrival event while it is still
+    // open. The next live position update can confirm arrival after closing.
+    if (popupIsOpen) return;
+
+    // Require two precise readings INSIDE the heritage area, and do not
+    // re-open an arrival story until the tourist leaves and returns.
+    if (heritageVisitTracker.observe(
+      siteId: place.id,
+      distanceMeters: distance,
+      accuracyMeters: position.accuracy,
+    )) {
+      _nearbyPreviewShown.add(place.id);
+      if (!popupIsOpen) {
         final entries = await journalService.getEntriesByPlace(place.id);
         if (!mounted || !widget.isActive) return;
-        await showPlacePopup(place, entries, distance, position.speed);
-      }
-    } else {
-      // Hysteresis avoids continuously restarting the story on noisy GPS.
-      if (distance > radius * 1.25) _alreadyNarrated.remove(place.id);
-      if (!autoMode) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Nearest place: ${place.name}. Distance: ${distance.toStringAsFixed(0)} m. '
-              'Narrative trigger range: ${radius.toStringAsFixed(0)} m.',
-            ),
-          ),
+        await showPlacePopup(
+          place,
+          entries,
+          distance,
+          position.speed,
+          phase: HeritageNarrativePhase.arrived,
         );
       }
+    } else if (HeritageArrivalPolicy.isNearby(distance) &&
+        // Being inside the area with a coarse GPS fix is NOT approaching.
+        // Ask GPS for a stable fix instead of announcing the wrong stage.
+        distance > HeritageArrivalPolicy.arrivalRadiusMeters &&
+        !_nearbyPreviewShown.contains(place.id) &&
+        !popupIsOpen) {
+      _nearbyPreviewShown.add(place.id);
+      final entries = await journalService.getEntriesByPlace(place.id);
+      if (!mounted || !widget.isActive) return;
+      await showPlacePopup(
+        place,
+        entries,
+        distance,
+        position.speed,
+        phase: HeritageArrivalPolicy.isApproaching(distance)
+            ? HeritageNarrativePhase.approaching
+            : HeritageNarrativePhase.nearby,
+      );
+    } else if (!autoMode && !HeritageArrivalPolicy.isNearby(distance)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: HeritageLocalizedText(
+            'No registered HeritageBot site within '
+            '${(radius / 1000).toStringAsFixed(0)} km. '
+            'Nearest: ${place.name} (${(distance / 1000).toStringAsFixed(1)} km).',
+          ),
+        ),
+      );
     }
   }
 
   Future<void> forceRefresh() async {
     if (!widget.isActive) return;
     // Explicit refresh may replay the current site's story on request.
-    if (nearestPlace != null) _alreadyNarrated.remove(nearestPlace!.id);
+    if (nearestPlace != null) _nearbyPreviewShown.remove(nearestPlace!.id);
 
     setState(() => loading = true);
 
@@ -11518,7 +12468,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
+          content: HeritageLocalizedText(
             "${appText(LanguageController.current.value.code, 'failedLocation')}: ${e.toString().replaceFirst('Exception: ', '')}",
           ),
         ),
@@ -11553,7 +12503,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
+                HeritageLocalizedText(
                   place.name,
                   style: const TextStyle(
                     fontSize: 21,
@@ -11562,7 +12512,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                   ),
                 ),
                 const SizedBox(height: 5),
-                Text(
+                HeritageLocalizedText(
                   distance == null
                       ? place.location
                       : '${place.location} • ${(distance / 1000).toStringAsFixed(2)} km away',
@@ -11587,7 +12537,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                           );
                         },
                         icon: const Icon(Icons.info_outline_rounded),
-                        label: const Text('View Details'),
+                        label: const HeritageLocalizedText('View Details'),
                       ),
                     ),
                     const SizedBox(width: 10),
@@ -11609,7 +12559,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                           );
                         },
                         icon: const Icon(Icons.directions_walk_rounded),
-                        label: const Text('Navigate'),
+                        label: const HeritageLocalizedText('Navigate'),
                         style: mainButtonStyle(),
                       ),
                     ),
@@ -11627,8 +12577,9 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     HeritagePlace place,
     List<JournalEntry> entries,
     double distance,
-    double speed,
-  ) async {
+    double speed, {
+    required HeritageNarrativePhase phase,
+  }) async {
     if (!mounted ||
         !widget.isActive ||
         !(ModalRoute.of(context)?.isCurrent ?? true))
@@ -11636,7 +12587,23 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
     popupIsOpen = true;
 
     final preferredLanguage = await languageService.getPreferredLanguage();
-    if (!mounted || !widget.isActive) {
+    if (!mounted ||
+        !widget.isActive ||
+        !(ModalRoute.of(context)?.isCurrent ?? true)) {
+      popupIsOpen = false;
+      return;
+    }
+    final latest = currentPosition;
+    if (latest == null ||
+        (phase == HeritageNarrativePhase.arrived &&
+            !HeritageArrivalPolicy.isArrived(
+              distanceMeters: locationService.distanceToSiteArea(latest, place),
+              accuracyMeters: latest.accuracy,
+            )) ||
+        (phase != HeritageNarrativePhase.arrived &&
+            !HeritageArrivalPolicy.isNearby(
+              locationService.distanceToSiteArea(latest, place),
+            ))) {
       popupIsOpen = false;
       return;
     }
@@ -11647,6 +12614,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
       speedMetersPerSecond: speed,
       memories: entries,
       preferredLanguage: preferredLanguage,
+      phase: phase,
     );
 
     await showModalBottomSheet(
@@ -11665,7 +12633,22 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
               controller: controller,
               padding: const EdgeInsets.all(20),
               children: [
-                Text(
+                HeritageLocalizedText(
+                  phase == HeritageNarrativePhase.arrived
+                      ? (place.id == 'uclm'
+                            ? 'You are now in UCLM — ${place.name}!'
+                            : 'You are now at ${place.name}!')
+                      : phase == HeritageNarrativePhase.approaching
+                      ? 'You are approaching ${place.name}.'
+                      : 'You are near ${place.name}.',
+                  style: const TextStyle(
+                    fontSize: 19,
+                    fontWeight: FontWeight.w900,
+                    color: AppColors.brown,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                HeritageLocalizedText(
                   place.name,
                   style: const TextStyle(
                     fontSize: 25,
@@ -11674,7 +12657,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                Text(
+                HeritageLocalizedText(
                   '${place.location} • ${(distance / 1000).toStringAsFixed(2)} ${appText(preferredLanguage.code, 'kmAway')}',
                   style: const TextStyle(
                     color: AppColors.clay,
@@ -11685,6 +12668,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                 NarrativeAutoPlaybackPanel(
                   storyFuture: storyFuture,
                   initialLanguage: preferredLanguage,
+                  showOfficialUclmLink: place.id == 'uclm',
                 ),
                 const SizedBox(height: 12),
                 AiGeneratedImageCard(
@@ -11721,11 +12705,13 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     );
                   },
                   icon: const Icon(Icons.add_rounded),
-                  label: Text(appText(preferredLanguage.code, 'addMemoryHere')),
+                  label: HeritageLocalizedText(
+                    appText(preferredLanguage.code, 'addMemoryHere'),
+                  ),
                   style: mainButtonStyle(),
                 ),
                 const SizedBox(height: 18),
-                Text(
+                HeritageLocalizedText(
                   entries.isEmpty
                       ? appText(preferredLanguage.code, 'noSavedMemories')
                       : appText(preferredLanguage.code, 'previousMemories'),
@@ -11829,7 +12815,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
             child: Column(
               children: [
                 if (loading)
-                  Text(
+                  HeritageLocalizedText(
                     appText(
                       LanguageController.current.value.code,
                       'startingLocation',
@@ -11840,7 +12826,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     ),
                   )
                 else if (nearestPlace != null && nearestDistance != null)
-                  Text(
+                  HeritageLocalizedText(
                     '${appText(LanguageController.current.value.code, 'nearest')}: ${nearestPlace!.name} • ${(nearestDistance! / 1000).toStringAsFixed(2)} km',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
@@ -11849,7 +12835,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     ),
                   )
                 else
-                  Text(
+                  HeritageLocalizedText(
                     appText(LanguageController.current.value.code, 'mapReady'),
                     textAlign: TextAlign.center,
                     style: const TextStyle(
@@ -11858,7 +12844,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                     ),
                   ),
                 const SizedBox(height: 8),
-                Text(
+                HeritageLocalizedText(
                   appText(
                     LanguageController.current.value.code,
                     'mapInstruction',
@@ -11873,7 +12859,7 @@ class _GeolocationScreenState extends State<GeolocationScreen> {
                 TextButton.icon(
                   onPressed: loading ? null : forceRefresh,
                   icon: const Icon(Icons.refresh_rounded),
-                  label: Text(
+                  label: HeritageLocalizedText(
                     appText(
                       LanguageController.current.value.code,
                       'refreshLocation',
@@ -11911,9 +12897,46 @@ class _MyJournalScreenState extends State<MyJournalScreen> {
     entriesFuture = journalService.getEntries();
   }
 
+  // HERITAGEBOT-CHECKLIST-2026-11-20: confirm journal deletion before Firestore write.
   Future<void> deleteEntry(String id) async {
-    await journalService.deleteEntry(id);
-    setState(reload);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const HeritageLocalizedText('Delete journal entry?'),
+        content: const HeritageLocalizedText(
+          'Are you sure you want to delete this journal entry? This cannot be undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const HeritageLocalizedText('No'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            child: const HeritageLocalizedText('Yes, delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await journalService.deleteEntry(id);
+      if (!mounted) return;
+      setState(reload);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: HeritageLocalizedText('Journal entry deleted.'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: HeritageLocalizedText('Unable to delete journal entry: $e'),
+        ),
+      );
+    }
   }
 
   Future<void> editEntry(JournalEntry entry) async {
@@ -11954,8 +12977,8 @@ class _MyJournalScreenState extends State<MyJournalScreen> {
                       ? Icons.school_rounded
                       : Icons.location_on_rounded,
                 ),
-                title: Text(place.name),
-                subtitle: Text(place.location),
+                title: HeritageLocalizedText(place.name),
+                subtitle: HeritageLocalizedText(place.location),
                 onTap: () {
                   Navigator.pop(context);
                   Navigator.push(
@@ -12001,7 +13024,7 @@ class _MyJournalScreenState extends State<MyJournalScreen> {
             return Center(
               child: Padding(
                 padding: const EdgeInsets.all(28),
-                child: Text(
+                child: HeritageLocalizedText(
                   appText(LanguageController.current.value.code, 'noJournal'),
                   textAlign: TextAlign.center,
                   style: const TextStyle(height: 1.4),
@@ -12100,7 +13123,11 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
         imagePaths.isEmpty &&
         videoPaths.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please add a letter, photo, or video.')),
+        const SnackBar(
+          content: HeritageLocalizedText(
+            'Please add a letter, photo, or video.',
+          ),
+        ),
       );
       return;
     }
@@ -12139,7 +13166,9 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Failed to save journal to Firestore: $e'),
+          content: HeritageLocalizedText(
+            'Failed to save journal to Firestore: $e',
+          ),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -12152,7 +13181,7 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(
+        content: HeritageLocalizedText(
           appText(LanguageController.current.value.code, 'journalSaved'),
         ),
       ),
@@ -12205,7 +13234,7 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
                 child: OutlinedButton.icon(
                   onPressed: pickImage,
                   icon: const Icon(Icons.image_rounded),
-                  label: const Text('Add Picture'),
+                  label: const HeritageLocalizedText('Add Picture'),
                   style: socialButtonStyle(),
                 ),
               ),
@@ -12214,7 +13243,7 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
                 child: OutlinedButton.icon(
                   onPressed: pickVideo,
                   icon: const Icon(Icons.video_library_rounded),
-                  label: const Text('Add Video'),
+                  label: const HeritageLocalizedText('Add Video'),
                   style: socialButtonStyle(),
                 ),
               ),
@@ -12222,7 +13251,7 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
           ),
           const SizedBox(height: 16),
           if (imagePaths.isNotEmpty) ...[
-            const Text(
+            const HeritageLocalizedText(
               'Selected Pictures',
               style: TextStyle(fontWeight: FontWeight.w900),
             ),
@@ -12245,7 +13274,7 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
             const SizedBox(height: 14),
           ],
           if (videoPaths.isNotEmpty) ...[
-            const Text(
+            const HeritageLocalizedText(
               'Selected Videos',
               style: TextStyle(fontWeight: FontWeight.w900),
             ),
@@ -12264,7 +13293,7 @@ class _AddJournalScreenState extends State<AddJournalScreen> {
           ElevatedButton.icon(
             onPressed: saving ? null : saveJournal,
             icon: const Icon(Icons.save_rounded),
-            label: Text(
+            label: HeritageLocalizedText(
               saving
                   ? appText(LanguageController.current.value.code, 'saving')
                   : appText(
@@ -12359,7 +13388,9 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
         videoPaths.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Keep at least a letter, photo, or video.'),
+          content: HeritageLocalizedText(
+            'Keep at least a letter, photo, or video.',
+          ),
         ),
       );
       return;
@@ -12388,7 +13419,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Journal entry updated.'),
+          content: HeritageLocalizedText('Journal entry updated.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -12399,7 +13430,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Could not update journal entry: $e'),
+          content: HeritageLocalizedText('Could not update journal entry: $e'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -12484,7 +13515,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
                 child: OutlinedButton.icon(
                   onPressed: pickImage,
                   icon: const Icon(Icons.image_rounded),
-                  label: const Text('Add Picture'),
+                  label: const HeritageLocalizedText('Add Picture'),
                   style: socialButtonStyle(),
                 ),
               ),
@@ -12493,7 +13524,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
                 child: OutlinedButton.icon(
                   onPressed: pickVideo,
                   icon: const Icon(Icons.video_library_rounded),
-                  label: const Text('Add Video'),
+                  label: const HeritageLocalizedText('Add Video'),
                   style: socialButtonStyle(),
                 ),
               ),
@@ -12501,7 +13532,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
           ),
           if (imagePaths.isNotEmpty) ...[
             const SizedBox(height: 18),
-            const Text(
+            const HeritageLocalizedText(
               'Pictures',
               style: TextStyle(fontWeight: FontWeight.w900),
             ),
@@ -12514,7 +13545,10 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
           ],
           if (videoPaths.isNotEmpty) ...[
             const SizedBox(height: 18),
-            const Text('Videos', style: TextStyle(fontWeight: FontWeight.w900)),
+            const HeritageLocalizedText(
+              'Videos',
+              style: TextStyle(fontWeight: FontWeight.w900),
+            ),
             const SizedBox(height: 8),
             ...videoPaths.map(
               (path) => Column(
@@ -12530,7 +13564,7 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
                         setState(() => videoPaths.remove(path));
                       },
                       icon: const Icon(Icons.delete_outline_rounded),
-                      label: const Text('Remove Video'),
+                      label: const HeritageLocalizedText('Remove Video'),
                     ),
                   ),
                 ],
@@ -12550,7 +13584,9 @@ class _EditJournalScreenState extends State<EditJournalScreen> {
                     ),
                   )
                 : const Icon(Icons.save_rounded),
-            label: Text(saving ? 'Saving Changes...' : 'Save Changes'),
+            label: HeritageLocalizedText(
+              saving ? 'Saving Changes...' : 'Save Changes',
+            ),
             style: mainButtonStyle(),
           ),
         ],
@@ -12572,7 +13608,7 @@ class ProfileScreen extends StatelessWidget {
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       SnackBar(
-        content: Text(text),
+        content: HeritageLocalizedText(text),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 3),
       ),
@@ -12600,7 +13636,7 @@ class ProfileScreen extends StatelessWidget {
                 ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: Text(
+                  child: HeritageLocalizedText(
                     appText(code, 'languageSettings'),
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
@@ -12624,7 +13660,7 @@ class ProfileScreen extends StatelessWidget {
                       .map(
                         (language) => DropdownMenuItem<String>(
                           value: language.code,
-                          child: Text(language.name),
+                          child: HeritageLocalizedText(language.name),
                         ),
                       )
                       .toList(),
@@ -12683,7 +13719,7 @@ class ProfileScreen extends StatelessWidget {
                           : null,
                     ),
                     const SizedBox(height: 14),
-                    Text(
+                    HeritageLocalizedText(
                       user?.displayName ?? appText(code, 'profileUser'),
                       style: const TextStyle(
                         fontSize: 21,
@@ -12692,7 +13728,7 @@ class ProfileScreen extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 4),
-                    Text(
+                    HeritageLocalizedText(
                       user?.email ?? appText(code, 'noEmail'),
                       style: const TextStyle(color: AppColors.textMuted),
                     ),
@@ -12716,8 +13752,8 @@ class ProfileScreen extends StatelessWidget {
                               color: AppColors.gold.withOpacity(0.22),
                               borderRadius: BorderRadius.circular(999),
                             ),
-                            child: Text(
-                              'Role: ${UserRoles.label(role)}',
+                            child: HeritageLocalizedText(
+                              '${translateUiText(code, 'Role')}: ${translateUiText(code, UserRoles.label(role))}',
                               style: const TextStyle(
                                 fontWeight: FontWeight.w800,
                                 color: AppColors.brown,
@@ -12747,7 +13783,7 @@ class ProfileScreen extends StatelessWidget {
                                 );
                               },
                         icon: const Icon(Icons.lock_reset_rounded),
-                        label: Text(
+                        label: HeritageLocalizedText(
                           isPasswordAccount
                               ? appText(code, 'changePassword')
                               : appText(code, 'changePasswordUnavailable'),
@@ -12761,7 +13797,7 @@ class ProfileScreen extends StatelessWidget {
                       child: ElevatedButton.icon(
                         onPressed: () => logout(context),
                         icon: const Icon(Icons.logout_rounded),
-                        label: Text(appText(code, 'logout')),
+                        label: HeritageLocalizedText(appText(code, 'logout')),
                         style: mainButtonStyle(),
                       ),
                     ),
@@ -12775,14 +13811,14 @@ class ProfileScreen extends StatelessWidget {
                     Icons.bookmarks_rounded,
                     color: AppColors.brown,
                   ),
-                  title: const Text(
+                  title: const HeritageLocalizedText(
                     'View Bookmarked Sites',
                     style: TextStyle(
                       fontWeight: FontWeight.w900,
                       color: AppColors.textPrimary,
                     ),
                   ),
-                  subtitle: const Text(
+                  subtitle: const HeritageLocalizedText(
                     'View and manage the heritage sites saved to your account.',
                   ),
                   trailing: const Icon(Icons.chevron_right_rounded),
@@ -12836,7 +13872,7 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
     messenger.hideCurrentSnackBar();
     messenger.showSnackBar(
       SnackBar(
-        content: Text(text),
+        content: HeritageLocalizedText(text),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 3),
       ),
@@ -12867,9 +13903,28 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
       return;
     }
 
-    if (mounted) {
-      setState(() => loading = true);
-    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const HeritageLocalizedText('Confirm password change'),
+        content: const HeritageLocalizedText(
+          'Do you want to save the new password for your HeritageBot account?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const HeritageLocalizedText('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const HeritageLocalizedText('Confirm'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+
+    setState(() => loading = true);
 
     try {
       await _auth.changeCurrentUserPassword(
@@ -12932,17 +13987,25 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
       body: ListView(
         padding: const EdgeInsets.all(18),
         children: [
-          const SectionTitle(
-            title: 'Change Password',
-            subtitle:
-                'Enter your current password and create a new password for your HeritageBot account.',
+          SectionTitle(
+            title: appText(
+              LanguageController.current.value.code,
+              'changePassword',
+            ),
+            subtitle: translateUiText(
+              LanguageController.current.value.code,
+              'Enter your current password and create a new password for your HeritageBot account.',
+            ),
           ),
           const SizedBox(height: 18),
           TextField(
             controller: currentPasswordController,
             obscureText: hideCurrentPassword,
             decoration: inputDecoration(
-              label: 'Current Password',
+              label: translateUiText(
+                LanguageController.current.value.code,
+                'Current Password',
+              ),
               icon: Icons.lock_rounded,
               suffix: IconButton(
                 icon: Icon(
@@ -12963,7 +14026,10 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
             controller: newPasswordController,
             obscureText: hideNewPassword,
             decoration: inputDecoration(
-              label: 'New Password',
+              label: translateUiText(
+                LanguageController.current.value.code,
+                'New Password',
+              ),
               icon: Icons.password_rounded,
               suffix: IconButton(
                 icon: Icon(
@@ -12984,7 +14050,10 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
             controller: confirmPasswordController,
             obscureText: hideConfirmPassword,
             decoration: inputDecoration(
-              label: 'Confirm New Password',
+              label: translateUiText(
+                LanguageController.current.value.code,
+                'Confirm New Password',
+              ),
               icon: Icons.verified_user_rounded,
               suffix: IconButton(
                 icon: Icon(
@@ -13015,18 +14084,11 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
                       ),
                     )
                   : const Icon(Icons.save_rounded),
-              label: Text(
+              label: HeritageLocalizedText(
                 loading ? 'Changing Password...' : 'Save New Password',
               ),
               style: mainButtonStyle(),
             ),
-          ),
-          const SizedBox(height: 12),
-          const InfoCard(
-            icon: Icons.info_rounded,
-            title: 'Password Account Only',
-            body:
-                'This feature works for accounts created using email and password. Google and Facebook users must change their password from their own account provider.',
           ),
         ],
       ),
@@ -13055,14 +14117,14 @@ class VideoPlaceCard extends StatelessWidget {
             color: AppColors.brown,
           ),
         ),
-        title: Text(
+        title: HeritageLocalizedText(
           place.name,
           style: const TextStyle(
             fontWeight: FontWeight.w900,
             color: AppColors.textPrimary,
           ),
         ),
-        subtitle: Text(
+        subtitle: HeritageLocalizedText(
           place.isTesting
               ? '${place.videoTitle} • TEST SITE'
               : place.videoTitle,
@@ -13102,54 +14164,195 @@ class LocalJournalImageThumb extends StatelessWidget {
 
 /// Displays the saved site image rather than a generic book marker.
 /// The UCLM testing site prefers the verified campus file in PlaceImageService.
-class JournalSiteThumbnail extends StatelessWidget {
+class JournalSiteThumbnail extends StatefulWidget {
   final String placeId;
-  const JournalSiteThumbnail({super.key, required this.placeId});
+  final String? placeName;
+
+  const JournalSiteThumbnail({
+    super.key,
+    required this.placeId,
+    this.placeName,
+  });
+
+  @override
+  State<JournalSiteThumbnail> createState() => _JournalSiteThumbnailState();
+}
+
+class _JournalSiteThumbnailState extends State<JournalSiteThumbnail> {
+  static const List<String> _casaFallbackUrls = [
+    PlaceImageService.verifiedCasaGorordoPhotoUrl,
+    'https://commons.wikimedia.org/wiki/Special:FilePath/Casa%20Gorordo%20Museum%2010.jpg',
+    'https://commons.wikimedia.org/wiki/Special:FilePath/Casa%20Gorordo%20Cebu%20Philippines.jpg',
+  ];
 
   @override
   Widget build(BuildContext context) {
+    final normalizedPlaceName = (widget.placeName ?? '').toLowerCase();
+    final looksLikeCasa =
+        widget.placeId == 'casa_gorordo' ||
+        normalizedPlaceName.contains('casa gorordo');
+    final looksLikeUclm =
+        widget.placeId == 'uclm' ||
+        normalizedPlaceName.contains('lapu-lapu and mandaue') ||
+        normalizedPlaceName.contains('uclm');
+
     HeritagePlace? site;
     for (final item in heritagePlaces) {
-      if (item.id == placeId) {
+      if (item.id == widget.placeId) {
         site = item;
         break;
       }
     }
-    final selectedSite = site;
-    if (selectedSite == null) {
-      return _placeholder();
+
+    if (site == null) {
+      if (looksLikeCasa)
+        return _fallbackThumbnail(
+          _casaFallbackUrls,
+          placeholderIcon: Icons.place_rounded,
+        );
+      if (looksLikeUclm)
+        return _fallbackThumbnail([
+          PlaceImageService.verifiedUclmPhotoUrl,
+        ], placeholderIcon: Icons.school_rounded);
+      return _placeholder(Icons.place_rounded);
     }
+
     return FutureBuilder<List<String>>(
-      future: PlaceImageService().getPlaceImageUrls(selectedSite, limit: 1),
+      future: PlaceImageService().getPlaceImageUrls(site!, limit: 3),
       builder: (context, snapshot) {
-        final urls = snapshot.data;
-        if (urls == null || urls.isEmpty) return _placeholder();
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(13),
-          child: Image.network(
-            urls.first,
+        final urls = <String>[
+          ...?snapshot.data,
+          if (looksLikeCasa) ..._casaFallbackUrls,
+          if (site!.id == 'uclm') PlaceImageService.verifiedUclmPhotoUrl,
+        ].where((url) => url.trim().isNotEmpty).toSet().toList();
+
+        if (snapshot.connectionState == ConnectionState.waiting &&
+            urls.isEmpty) {
+          return const SizedBox(
             width: 64,
             height: 64,
-            fit: BoxFit.cover,
-            errorBuilder: (_, __, ___) => _placeholder(),
-          ),
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          );
+        }
+
+        if (urls.isEmpty) {
+          return looksLikeCasa
+              ? _fallbackThumbnail(
+                  _casaFallbackUrls,
+                  placeholderIcon: Icons.place_rounded,
+                )
+              : _placeholder(
+                  looksLikeUclm ? Icons.school_rounded : Icons.place_rounded,
+                );
+        }
+
+        return _fallbackThumbnail(
+          urls,
+          placeholderIcon: looksLikeUclm
+              ? Icons.school_rounded
+              : Icons.place_rounded,
         );
       },
     );
   }
 
-  Widget _placeholder() => Container(
+  Widget _fallbackThumbnail(
+    List<String> urls, {
+    required IconData placeholderIcon,
+  }) {
+    return _FallbackNetworkSquareImage(
+      urls: urls,
+      size: 64,
+      borderRadius: 13,
+      placeholder: _placeholder(placeholderIcon),
+    );
+  }
+
+  Widget _placeholder(IconData icon) => Container(
     width: 64,
     height: 64,
     decoration: BoxDecoration(
       color: AppColors.surfaceMuted,
       borderRadius: BorderRadius.circular(13),
     ),
-    child: Icon(
-      placeId == 'uclm' ? Icons.school_rounded : Icons.place_rounded,
-      color: AppColors.brown,
-    ),
+    child: Icon(icon, color: AppColors.brown),
   );
+}
+
+class _FallbackNetworkSquareImage extends StatefulWidget {
+  final List<String> urls;
+  final double size;
+  final double borderRadius;
+  final Widget placeholder;
+
+  const _FallbackNetworkSquareImage({
+    required this.urls,
+    required this.size,
+    required this.borderRadius,
+    required this.placeholder,
+  });
+
+  @override
+  State<_FallbackNetworkSquareImage> createState() =>
+      _FallbackNetworkSquareImageState();
+}
+
+class _FallbackNetworkSquareImageState
+    extends State<_FallbackNetworkSquareImage> {
+  int _index = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.urls.isEmpty || _index >= widget.urls.length) {
+      return widget.placeholder;
+    }
+
+    final url = widget.urls[_index];
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(widget.borderRadius),
+      child: Image.network(
+        url,
+        width: widget.size,
+        height: widget.size,
+        fit: BoxFit.cover,
+        loadingBuilder: (context, child, progress) {
+          if (progress == null) return child;
+          return Container(
+            width: widget.size,
+            height: widget.size,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(color: AppColors.surfaceMuted),
+            child: const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            ),
+          );
+        },
+        errorBuilder: (_, __, ___) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            if (_index < widget.urls.length - 1) {
+              setState(() => _index += 1);
+            }
+          });
+          return _index < widget.urls.length - 1
+              ? Container(
+                  width: widget.size,
+                  height: widget.size,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(color: AppColors.surfaceMuted),
+                  child: const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                )
+              : widget.placeholder;
+        },
+      ),
+    );
+  }
 }
 
 class JournalCard extends StatelessWidget {
@@ -13177,36 +14380,27 @@ class JournalCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                JournalSiteThumbnail(placeId: entry.placeId),
+                JournalSiteThumbnail(
+                  placeId: entry.placeId,
+                  placeName: entry.placeName,
+                ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: Text(
-                    entry.placeName,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w900,
-                      fontSize: 17,
-                      color: AppColors.textPrimary,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: HeritageLocalizedText(
+                      entry.placeName,
+                      maxLines: 1,
+                      softWrap: false,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: 17,
+                        color: AppColors.textPrimary,
+                      ),
                     ),
                   ),
                 ),
-                if (onEdit != null)
-                  IconButton(
-                    tooltip: 'Edit journal',
-                    onPressed: onEdit,
-                    icon: const Icon(
-                      Icons.edit_rounded,
-                      color: AppColors.brown,
-                    ),
-                  ),
-                if (onDelete != null)
-                  IconButton(
-                    tooltip: 'Delete journal',
-                    onPressed: onDelete,
-                    icon: const Icon(
-                      Icons.delete_rounded,
-                      color: Colors.redAccent,
-                    ),
-                  ),
               ],
             ),
             const SizedBox(height: 8),
@@ -13218,7 +14412,7 @@ class JournalCard extends StatelessWidget {
                   color: AppColors.textMuted,
                 ),
                 const SizedBox(width: 6),
-                Text(
+                HeritageLocalizedText(
                   heritageBotTimestamp(entry.createdAtMillis),
                   style: const TextStyle(
                     color: AppColors.textMuted,
@@ -13230,7 +14424,10 @@ class JournalCard extends StatelessWidget {
             ),
             if (entry.letter.isNotEmpty) ...[
               const SizedBox(height: 12),
-              Text(entry.letter, style: const TextStyle(height: 1.45)),
+              HeritageTranslatedContent(
+                text: entry.letter,
+                style: const TextStyle(height: 1.45),
+              ),
             ],
             if (entry.imagePaths.isNotEmpty) ...[
               const SizedBox(height: 12),
@@ -13269,6 +14466,37 @@ class JournalCard extends StatelessWidget {
                     'attachedVideo',
                   ),
                 ),
+              ),
+            ],
+            if (onEdit != null || onDelete != null) ...[
+              const SizedBox(height: 14),
+              const Divider(height: 1),
+              const SizedBox(height: 9),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (onEdit != null)
+                    OutlinedButton.icon(
+                      onPressed: onEdit,
+                      icon: const Icon(Icons.edit_rounded, size: 18),
+                      label: const HeritageLocalizedText('Edit'),
+                    ),
+                  if (onEdit != null && onDelete != null)
+                    const SizedBox(width: 10),
+                  if (onDelete != null)
+                    OutlinedButton.icon(
+                      onPressed: onDelete,
+                      icon: const Icon(
+                        Icons.delete_outline_rounded,
+                        size: 18,
+                        color: Colors.redAccent,
+                      ),
+                      label: const HeritageLocalizedText(
+                        'Delete',
+                        style: TextStyle(color: Colors.redAccent),
+                      ),
+                    ),
+                ],
               ),
             ],
           ],
@@ -13385,7 +14613,7 @@ class _LocalJournalVideoPlayerState extends State<LocalJournalVideoPlayer> {
                 child: CircularProgressIndicator(strokeWidth: 2),
               ),
               const SizedBox(width: 12),
-              Expanded(child: Text(widget.title)),
+              Expanded(child: HeritageLocalizedText(widget.title)),
             ],
           ),
         ),
@@ -13396,8 +14624,8 @@ class _LocalJournalVideoPlayerState extends State<LocalJournalVideoPlayer> {
       return Card(
         child: ListTile(
           leading: const Icon(Icons.error_rounded, color: Colors.redAccent),
-          title: Text(widget.title),
-          subtitle: const Text(
+          title: HeritageLocalizedText(widget.title),
+          subtitle: const HeritageLocalizedText(
             'This saved video file cannot be found. Add the video again so HeritageBot can copy it into app storage.',
           ),
         ),
@@ -13417,7 +14645,7 @@ class _LocalJournalVideoPlayerState extends State<LocalJournalVideoPlayer> {
                 const Icon(Icons.video_file_rounded, color: AppColors.gold),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
+                  child: HeritageLocalizedText(
                     widget.title,
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
@@ -13447,7 +14675,7 @@ class _LocalJournalVideoPlayerState extends State<LocalJournalVideoPlayer> {
                       ? Icons.pause_rounded
                       : Icons.play_arrow_rounded,
                 ),
-                label: Text(
+                label: HeritageLocalizedText(
                   videoController.value.isPlaying
                       ? 'Pause Video'
                       : 'Play Video',
@@ -13549,7 +14777,7 @@ class _HeritageVideoPlayerState extends State<HeritageVideoPlayer> {
                 ),
                 const SizedBox(width: 12),
                 Expanded(
-                  child: Text(
+                  child: HeritageLocalizedText(
                     widget.title,
                     style: const TextStyle(
                       fontWeight: FontWeight.w900,
@@ -13571,9 +14799,14 @@ class _HeritageVideoPlayerState extends State<HeritageVideoPlayer> {
             else
               ClipRRect(
                 borderRadius: BorderRadius.circular(18),
-                child: AspectRatio(
-                  aspectRatio: controller.value.aspectRatio,
-                  child: VideoPlayer(controller),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 240),
+                  child: AspectRatio(
+                    aspectRatio: controller.value.aspectRatio > 0
+                        ? controller.value.aspectRatio
+                        : 16 / 9,
+                    child: VideoPlayer(controller),
+                  ),
                 ),
               ),
             const SizedBox(height: 12),
@@ -13586,7 +14819,7 @@ class _HeritageVideoPlayerState extends State<HeritageVideoPlayer> {
                       ? Icons.pause_rounded
                       : Icons.play_arrow_rounded,
                 ),
-                label: Text(
+                label: HeritageLocalizedText(
                   controller.value.isPlaying ? 'Pause Video' : 'Play Video',
                 ),
                 style: mainButtonStyle(),
@@ -13639,7 +14872,7 @@ class AiGeneratedImageCard extends StatelessWidget {
               const Icon(Icons.photo_library_rounded, color: AppColors.brown),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
+                child: HeritageLocalizedText(
                   'Heritage Area Photos - ${place.name}',
                   style: const TextStyle(
                     fontSize: 16,
@@ -13686,7 +14919,7 @@ class AiGeneratedImageCard extends StatelessWidget {
             },
           ),
           const SizedBox(height: 8),
-          const Text(
+          const HeritageLocalizedText(
             'Swipe left or right to view photos. Photos are retrieved from online open heritage image sources when available; otherwise, the app shows a safe preview.',
             style: TextStyle(
               color: AppColors.textMuted,
@@ -13727,6 +14960,9 @@ class _HeritagePhotoCarouselState extends State<HeritagePhotoCarousel> {
   @override
   Widget build(BuildContext context) {
     final total = widget.imageUrls.length;
+    if (total == 0) {
+      return HeritagePhotoFallback(placeName: widget.placeName);
+    }
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
@@ -13758,6 +14994,21 @@ class _HeritagePhotoCarouselState extends State<HeritagePhotoCarousel> {
                     );
                   },
                   errorBuilder: (context, error, stackTrace) {
+                    final original = PlaceImageService.originalFor(
+                      widget.imageUrls[index],
+                    );
+                    if (original != null &&
+                        original != widget.imageUrls[index]) {
+                      return Image.network(
+                        original,
+                        width: double.infinity,
+                        height: 220,
+                        fit: BoxFit.cover,
+                        cacheWidth: 1200,
+                        errorBuilder: (_, __, ___) =>
+                            HeritagePhotoFallback(placeName: widget.placeName),
+                      );
+                    }
                     return HeritagePhotoFallback(placeName: widget.placeName);
                   },
                 );
@@ -13775,7 +15026,7 @@ class _HeritagePhotoCarouselState extends State<HeritagePhotoCarousel> {
                   color: Colors.black.withOpacity(0.55),
                   borderRadius: BorderRadius.circular(999),
                 ),
-                child: Text(
+                child: HeritageLocalizedText(
                   '${_currentIndex + 1}/$total',
                   style: const TextStyle(
                     color: Colors.white,
@@ -13880,7 +15131,7 @@ class HeritagePhotoFallback extends StatelessWidget {
           const SizedBox(height: 10),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 18),
-            child: Text(
+            child: HeritageLocalizedText(
               name,
               textAlign: TextAlign.center,
               style: const TextStyle(
@@ -13894,4 +15145,74 @@ class HeritagePhotoFallback extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Location-aware wording for the official-campus fallback, in the tourist's
+/// selected language. This does not claim RAG approval when none exists.
+String _uclmPhaseIntro(String code, HeritageNarrativePhase phase) {
+  const labels = <String, List<String>>{
+    'en': [
+      'You are near UCLM. Explore its campus background as you travel closer.',
+      'You are approaching UCLM. Follow the route to the campus.',
+      'You are now in UCLM — University of Cebu Lapu-Lapu and Mandaue.',
+    ],
+    'fil': [
+      'Malapit ka na sa UCLM. Alamin ang kasaysayan ng kampus habang papalapit.',
+      'Papalapit ka na sa UCLM. Sundan ang ruta patungo sa kampus.',
+      'Nasa loob ka na ngayon ng UCLM — University of Cebu Lapu-Lapu and Mandaue.',
+    ],
+    'ja': [
+      'UCLMの近くにいます。キャンパスの歴史について学びましょう。',
+      'UCLMに近づいています。案内ルートに従ってください。',
+      '現在、UCLM（University of Cebu Lapu-Lapu and Mandaue）のキャンパス内にいます。',
+    ],
+    'ko': [
+      'UCLM 근처에 있습니다. 캠퍼스에 대해 알아보세요.',
+      'UCLM에 가까워지고 있습니다. 안내 경로를 따라가세요.',
+      '이제 UCLM(University of Cebu Lapu-Lapu and Mandaue) 캠퍼스 안에 있습니다.',
+    ],
+    'zh': [
+      '您现在位于 UCLM 附近，可以先了解校园的历史。',
+      '您正在接近 UCLM，请沿导航路线前往校园。',
+      '您现在已进入 UCLM（宿务大学拉普拉普和曼达维校区）。',
+    ],
+    'nl': [
+      'Je bent in de buurt van UCLM. Ontdek alvast de geschiedenis van de campus.',
+      'Je nadert UCLM. Volg de route naar de campus.',
+      'Je bent nu op de campus van UCLM — University of Cebu Lapu-Lapu and Mandaue.',
+    ],
+    'es': [
+      'Estás cerca de UCLM. Descubre la historia del campus mientras te acercas.',
+      'Te estás acercando a UCLM. Sigue la ruta hasta el campus.',
+      'Ahora estás dentro del campus de UCLM — University of Cebu Lapu-Lapu and Mandaue.',
+    ],
+  };
+  final index = switch (phase) {
+    HeritageNarrativePhase.nearby => 0,
+    HeritageNarrativePhase.approaching => 1,
+    HeritageNarrativePhase.arrived => 2,
+  };
+  return (labels[code] ?? labels['en']!)[index];
+}
+
+/// Official UC-LM campus information only. Not presented as an approved RAG
+/// narrative or a Firestore source; links to the university's own page.
+String _officialUclmOverview(String code) {
+  const descriptions = <String, String>{
+    'en':
+        'CAMPUS INFORMATION (not an AI-generated historical narrative): The University of Cebu Lapu-Lapu and Mandaue (UCLM) campus is on A.C. Cortes Avenue, Looc, Mandaue City. According to the University of Cebu, this campus was established in May 1995. Official information: https://uc.edu.ph/lmcampus/',
+    'fil':
+        'IMPORMASYON TUNGKOL SA KAMPUS (hindi salaysay ng kasaysayan na ginawa ng AI): Ang kampus ng University of Cebu Lapu-Lapu and Mandaue (UCLM) ay nasa A.C. Cortes Avenue, Looc, Mandaue City. Ayon sa University of Cebu, itinatag ang kampus noong Mayo 1995. Opisyal na impormasyon: https://uc.edu.ph/lmcampus/',
+    'ja':
+        'キャンパス情報（AIが生成した歴史物語ではありません）：University of Cebu Lapu-Lapu and Mandaue（UCLM）は、マンダウエ市ロオック地区のA.C. Cortes Avenueにあります。大学の公式情報によると、キャンパスは1995年5月に設立されました。公式情報：https://uc.edu.ph/lmcampus/',
+    'ko':
+        '캠퍼스 정보(AI가 생성한 역사 이야기가 아닙니다): University of Cebu Lapu-Lapu and Mandaue(UCLM) 캠퍼스는 만다우에시 Looc의 A.C. Cortes Avenue에 있습니다. 대학 공식 안내에 따르면 1995년 5월에 설립되었습니다. 공식 정보: https://uc.edu.ph/lmcampus/',
+    'zh':
+        '校区信息（非 AI 生成的历史叙述）：宿务大学拉普拉普—曼达维校区（UCLM）位于曼达维市 Looc 的 A.C. Cortes Avenue。根据宿务大学官方资料，该校区成立于1995年5月。官方网站：https://uc.edu.ph/lmcampus/',
+    'nl':
+        'CAMPUSINFORMATIE (geen door AI gegenereerd historisch verhaal): De campus van University of Cebu Lapu-Lapu and Mandaue (UCLM) ligt aan A.C. Cortes Avenue in Looc, Mandaue City. Volgens de universiteit is de campus opgericht in mei 1995. Officiële informatie: https://uc.edu.ph/lmcampus/',
+    'es':
+        'INFORMACIÓN DEL CAMPUS (no es una narración histórica generada por IA): El campus de University of Cebu Lapu-Lapu and Mandaue (UCLM) está ubicado en A.C. Cortes Avenue, Looc, Mandaue City. Según la universidad, fue establecido en mayo de 1995. Información oficial: https://uc.edu.ph/lmcampus/',
+  };
+  return descriptions[code] ?? descriptions['en']!;
 }

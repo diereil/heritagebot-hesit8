@@ -1,0 +1,14 @@
+[
+  {
+    "find": "Testing/Quality Assurance Phase",
+    "replace": "Testing Phase"
+  },
+  {
+    "find": "The researchers used the Flutter testing framework (flutter_test) to write unit and widget tests that run on the host machine without a physical device. Firebase services were replaced with in-memory test versions so that authentication, database, and storage behavior could be checked consistently. A total of 120 test cases were executed across the system’s modules, and all of them passed, as shown in Table 23.",
+    "replace": "The researchers used the Flutter testing framework (flutter_test) to write unit and widget tests that run on the host machine without a physical device. Firebase Authentication, Cloud Firestore, the Gemini API, Cloudinary, and the device GPS were replaced with in-memory test versions so that authentication, database, AI, media, and location behavior could be checked consistently without changing any live data. A total of 120 test cases were executed across the system’s modules, and all of them passed, as shown in Table 23. The same tests were also run on an Android phone (Infinix X6531B, Android 14) to capture the application screenshots presented in Appendix D."
+  },
+  {
+    "find": "The researchers used Flutter widget tests with simulated Firebase services to validate 40 workflows that cross module boundaries, and all of them passed, as shown in Table 24.",
+    "replace": "The researchers used Flutter widget tests with simulated Firebase, Gemini, Cloudinary, and GPS services to validate 40 workflows that cross module boundaries, and all of them passed, as shown in Table 24. The application screenshots presented in Appendix E were captured by running these tests on the same Android phone."
+  }
+]

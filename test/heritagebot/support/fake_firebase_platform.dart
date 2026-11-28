@@ -26,6 +26,7 @@
 // ignore_for_file: depend_on_referenced_packages, invalid_use_of_protected_member
 
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:cloud_firestore_platform_interface/cloud_firestore_platform_interface.dart';
 import 'package:firebase_auth_platform_interface/firebase_auth_platform_interface.dart';
@@ -119,10 +120,39 @@ class _StoredAccount {
   final String providerId;
 }
 
+/// True on an Android/iOS device (screenshot runs), false on the host VM.
+bool get _onDevice => Platform.isAndroid || Platform.isIOS;
+
 class FakeFirebaseAuthPlatform extends FirebaseAuthPlatform {
-  FakeFirebaseAuthPlatform({List<FakeAuthAccount> accounts = const []})
+  /// On the host every test file gets a new fake. On a phone (screenshot
+  /// runs) several test files share one app process, and FirebaseAuth keeps
+  /// the first fake it was given, so that one fake is reused and reset with
+  /// each test file's accounts.
+  factory FakeFirebaseAuthPlatform({
+    List<FakeAuthAccount> accounts = const [],
+  }) {
+    final shared = _sharedOnDevice;
+    if (shared != null) return shared.._startNewTestFile(accounts);
+    final created = FakeFirebaseAuthPlatform.fresh(accounts: accounts);
+    if (_onDevice) _sharedOnDevice = created;
+    return created;
+  }
+
+  FakeFirebaseAuthPlatform.fresh({List<FakeAuthAccount> accounts = const []})
       : _accounts = accounts.map(_StoredAccount.from).toList(),
         super();
+
+  static FakeFirebaseAuthPlatform? _sharedOnDevice;
+
+  void _startNewTestFile(List<FakeAuthAccount> accounts) {
+    _accounts
+      ..clear()
+      ..addAll(accounts.map(_StoredAccount.from));
+    clearCallLogs();
+    _oauthIdTokens.clear();
+    _currentUser = null;
+    _authEvents.add(null);
+  }
 
   final List<_StoredAccount> _accounts;
   final List<FakeSignInCall> signInCalls = <FakeSignInCall>[];
@@ -526,7 +556,23 @@ String _parentPath(String documentPath) {
 }
 
 class FakeFirebaseFirestorePlatform extends FirebaseFirestorePlatform {
-  FakeFirebaseFirestorePlatform() : super();
+  /// Same sharing rule as [FakeFirebaseAuthPlatform]: new per test file on
+  /// the host; on a phone one shared fake, emptied for each test file.
+  factory FakeFirebaseFirestorePlatform() {
+    final shared = _sharedOnDevice;
+    if (shared != null) {
+      shared.documents.clear();
+      shared._autoId = 0;
+      return shared;
+    }
+    final created = FakeFirebaseFirestorePlatform.fresh();
+    if (_onDevice) _sharedOnDevice = created;
+    return created;
+  }
+
+  FakeFirebaseFirestorePlatform.fresh() : super();
+
+  static FakeFirebaseFirestorePlatform? _sharedOnDevice;
 
   /// In-memory documents keyed by full document path (e.g. "users/uid").
   final Map<String, Map<String, dynamic>> documents =
@@ -538,6 +584,20 @@ class FakeFirebaseFirestorePlatform extends FirebaseFirestorePlatform {
 
   void seedDocument(String path, Map<String, dynamic> data) {
     documents[path] = Map<String, dynamic>.of(data);
+  }
+
+  // Real HeritageBot submission reviews require a Firestore transaction.
+  // Stage all changes and commit only if the handler succeeds.
+  @override
+  Future<T?> runTransaction<T>(
+    TransactionHandler<T> transactionHandler, {
+    Duration timeout = const Duration(seconds: 30),
+    int maxAttempts = 5,
+  }) async {
+    final transaction = _FakeFirestoreTransaction(this);
+    final result = await transactionHandler(transaction);
+    transaction.commit();
+    return result;
   }
 
   @override
@@ -565,6 +625,103 @@ class FakeFirebaseFirestorePlatform extends FirebaseFirestorePlatform {
         Map<String, dynamic>.of(_defaultQueryParameters),
         isCollectionGroup: true,
       );
+}
+
+// A transaction implementation for the existing in-memory Firestore fake.
+// All changes are staged and applied together after the callback succeeds.
+class _FakeFirestoreTransaction extends TransactionPlatform {
+  _FakeFirestoreTransaction(this._store);
+
+  final FakeFirebaseFirestorePlatform _store;
+  final List<void Function(Map<String, Map<String, dynamic>>)> _writes = [];
+  bool _writeStarted = false;
+  bool _committed = false;
+
+  @override
+  Future<DocumentSnapshotPlatform> get(String documentPath) async {
+    _ensureOpen();
+    if (_writeStarted) {
+      throw StateError('All transaction reads must precede writes.');
+    }
+    return _store.doc(documentPath).get();
+  }
+
+  @override
+  TransactionPlatform update(
+    String documentPath,
+    Map<FieldPath, dynamic> data,
+  ) {
+    _ensureOpen();
+    _writeStarted = true;
+    final changes = Map<FieldPath, dynamic>.of(data);
+    _writes.add((working) {
+      final existing = working[documentPath];
+      if (existing == null) {
+        throw FirebaseException(
+          plugin: 'cloud_firestore',
+          code: 'not-found',
+          message: 'No document exists at $documentPath',
+        );
+      }
+      for (final field in changes.entries) {
+        existing[field.key.components.join('.')] = field.value;
+      }
+    });
+    return this;
+  }
+
+  @override
+  TransactionPlatform set(
+    String documentPath,
+    Map<String, dynamic> data, [
+    SetOptions? options,
+  ]) {
+    _ensureOpen();
+    _writeStarted = true;
+    final copy = Map<String, dynamic>.of(data);
+    final merge = options?.merge == true;
+    if (options?.mergeFields != null) {
+      throw UnsupportedError('Transaction mergeFields not supported by fake.');
+    }
+    _writes.add((working) {
+      final old = working[documentPath];
+      working[documentPath] = merge && old != null
+          ? (Map<String, dynamic>.of(old)..addAll(copy))
+          : Map<String, dynamic>.of(copy);
+    });
+    return this;
+  }
+
+  @override
+  TransactionPlatform delete(String documentPath) {
+    _ensureOpen();
+    _writeStarted = true;
+    _writes.add((working) {
+      working.remove(documentPath);
+    });
+    return this;
+  }
+
+  void commit() {
+    _ensureOpen();
+    final working = <String, Map<String, dynamic>>{
+      for (final entry in _store.documents.entries)
+        entry.key: Map<String, dynamic>.of(entry.value),
+    };
+    for (final write in _writes) {
+      write(working);
+    }
+    _store.documents
+      ..clear()
+      ..addAll(working);
+    _committed = true;
+  }
+
+  void _ensureOpen() {
+    if (_committed) {
+      throw StateError('Transaction already committed.');
+    }
+  }
 }
 
 class FakeDocumentReferencePlatform extends DocumentReferencePlatform {

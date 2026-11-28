@@ -118,31 +118,38 @@ CONTRIBUTOR NOTES (NOT VERIFIED): ${contributorSource.notes}
 CURATED EVIDENCE:
 ${evidenceText.join('\n\n')}
 ''';
-    final response = await http
+    final endpoint = Uri.parse(
+      'https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent',
+    );
+    final requestBody = jsonEncode({
+      'contents': [
+        {
+          'parts': [
+            {'text': prompt},
+          ],
+        },
+      ],
+      'generationConfig': {
+        'temperature': 0.0,
+        'maxOutputTokens': 1800,
+        'responseMimeType': 'application/json',
+      },
+    });
+    Future<http.Response> generate() => http
         .post(
-          Uri.parse(
-            'https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent',
-          ),
+          endpoint,
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey,
           },
-          body: jsonEncode({
-            'contents': [
-              {
-                'parts': [
-                  {'text': prompt},
-                ],
-              },
-            ],
-            'generationConfig': {
-              'temperature': 0.0,
-              'maxOutputTokens': 1800,
-              'responseMimeType': 'application/json',
-            },
-          }),
+          body: requestBody,
         )
-        .timeout(const Duration(seconds: 30));
+        .timeout(const Duration(seconds: 45));
+    var response = await generate();
+    if (response.statusCode == 429 || response.statusCode == 503) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      response = await generate();
+    }
     if (response.statusCode != 200) {
       throw StateError(
         'Gemini fact checking returned HTTP ${response.statusCode}.',

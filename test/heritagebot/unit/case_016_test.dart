@@ -66,6 +66,10 @@ void main() {
 
     // STEP 4: Tap the real "Save New Password" button.
     await tapVisible(tester, find.text('Save New Password'));
+
+    // STEP 5: Confirm the change in the real confirmation dialog.
+    await pumpUntilFound(tester, find.text('Confirm password change'));
+    await tapVisible(tester, find.text('Confirm'));
     await pumpUntilFound(
         tester, snackBarWithText('Password changed successfully.'));
 

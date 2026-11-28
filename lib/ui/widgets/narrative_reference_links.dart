@@ -3,14 +3,20 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/constants/app_colors.dart';
 import '../../services/narrative_source_formatter.dart';
+import '../../services/language_service.dart';
 
 /// References attached by the RAG generator, shown as tappable HTTPS links.
 /// Opening a link does not imply that HeritageBot has independently verified
 /// every historical statement: tourists can inspect the cited source directly.
 class NarrativeReferenceLinks extends StatelessWidget {
   final String narrative;
+  final String? languageCode;
 
-  const NarrativeReferenceLinks({super.key, required this.narrative});
+  const NarrativeReferenceLinks({
+    super.key,
+    required this.narrative,
+    this.languageCode,
+  });
 
   Future<void> _openReference(
     BuildContext context,
@@ -23,9 +29,12 @@ class NarrativeReferenceLinks extends StatelessWidget {
       );
       if (!opened && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text(
-              'Unable to open source. Check your browser and internet connection.',
+              appText(
+                languageCode ?? LanguageController.current.value.code,
+                'referenceOpenFailed',
+              ),
             ),
           ),
         );
@@ -33,9 +42,12 @@ class NarrativeReferenceLinks extends StatelessWidget {
     } catch (_) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
+          SnackBar(
             content: Text(
-              'Unable to open source. Check your browser and internet connection.',
+              appText(
+                languageCode ?? LanguageController.current.value.code,
+                'referenceOpenFailed',
+              ),
             ),
           ),
         );
@@ -58,14 +70,17 @@ class NarrativeReferenceLinks extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Row(
+            Row(
               children: [
-                Icon(Icons.fact_check_rounded, color: AppColors.brown),
-                SizedBox(width: 10),
+                const Icon(Icons.fact_check_rounded, color: AppColors.brown),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Text(
-                    'REFERENCES USED BY HERITAGEBOT RAG',
-                    style: TextStyle(
+                    appText(
+                      languageCode ?? LanguageController.current.value.code,
+                      'referenceHeading',
+                    ),
+                    style: const TextStyle(
                       color: AppColors.textPrimary,
                       fontWeight: FontWeight.w800,
                       fontSize: 15,
@@ -76,21 +91,33 @@ class NarrativeReferenceLinks extends StatelessWidget {
             ),
             const SizedBox(height: 12),
             if (sources.isEmpty)
-              const Text(
-                'No clickable, approved historical reference was cited for this narrative. Ask an administrator to review the AI Knowledge Base.',
-                style: TextStyle(color: AppColors.textMuted, height: 1.45),
+              Text(
+                appText(
+                  languageCode ?? LanguageController.current.value.code,
+                  'referenceNone',
+                ),
+                style: const TextStyle(
+                  color: AppColors.textMuted,
+                  height: 1.45,
+                ),
               )
             else ...[
-              const Text(
-                'Tap a source to open its original website and check the historical evidence.',
-                style: TextStyle(color: AppColors.textMuted, fontSize: 13),
+              Text(
+                appText(
+                  languageCode ?? LanguageController.current.value.code,
+                  'referenceTap',
+                ),
+                style: const TextStyle(
+                  color: AppColors.textMuted,
+                  fontSize: 13,
+                ),
               ),
               const SizedBox(height: 8),
               for (final source in sources)
                 Semantics(
                   link: true,
                   label:
-                      'Open ${source.title}, historical source ${source.citationId}',
+                      '${appText(languageCode ?? LanguageController.current.value.code, 'referenceOpenLabel')}: ${source.title} [${source.citationId}]',
                   child: InkWell(
                     onTap: () => _openReference(context, source),
                     borderRadius: BorderRadius.circular(12),
@@ -139,9 +166,12 @@ class NarrativeReferenceLinks extends StatelessWidget {
                 ),
             ],
             const SizedBox(height: 4),
-            const Text(
-              'Sources are provided for verification; AI-generated claims still require critical review.',
-              style: TextStyle(color: AppColors.textMuted, fontSize: 12),
+            Text(
+              appText(
+                languageCode ?? LanguageController.current.value.code,
+                'referenceDisclaimer',
+              ),
+              style: const TextStyle(color: AppColors.textMuted, fontSize: 12),
             ),
           ],
         ),

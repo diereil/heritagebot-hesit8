@@ -42,10 +42,7 @@ class UserService {
       return null;
     }
 
-    return UserProfile.fromMap(
-      data,
-      uid: uid,
-    );
+    return UserProfile.fromMap(data, uid: uid);
   }
 
   Future<UserProfile> _createOrUpdateAdminProfile(User firebaseUser) async {
@@ -55,8 +52,7 @@ class UserService {
 
     final now = DateTime.now().millisecondsSinceEpoch;
 
-    final fullName =
-        firebaseUser.displayName?.trim().isNotEmpty == true
+    final fullName = firebaseUser.displayName?.trim().isNotEmpty == true
         ? firebaseUser.displayName!.trim()
         : (existingData?['fullName']?.toString().trim().isNotEmpty == true
               ? existingData!['fullName'].toString().trim()
@@ -87,15 +83,9 @@ class UserService {
       'updatedAtMillis': now,
     };
 
-    await reference.set(
-      data,
-      SetOptions(merge: true),
-    );
+    await reference.set(data, SetOptions(merge: true));
 
-    return UserProfile.fromMap(
-      data,
-      uid: firebaseUser.uid,
-    );
+    return UserProfile.fromMap(data, uid: firebaseUser.uid);
   }
 
   Future<void> savePublicProfile({
@@ -135,22 +125,19 @@ class UserService {
 
     final now = DateTime.now().millisecondsSinceEpoch;
 
-    await reference.set(
-      {
-        'uid': firebaseUser.uid,
-        'fullName': safeName,
-        'email': firebaseUser.email?.trim() ?? '',
-        'role': role,
-        'preferredLanguage': preferredLanguage.trim().isEmpty
-            ? 'en'
-            : preferredLanguage.trim(),
-        'accountStatus': 'active',
-        'photoUrl': firebaseUser.photoURL?.trim() ?? '',
-        'createdAtMillis': now,
-        'updatedAtMillis': now,
-      },
-      SetOptions(merge: true),
-    );
+    await reference.set({
+      'uid': firebaseUser.uid,
+      'fullName': safeName,
+      'email': firebaseUser.email?.trim() ?? '',
+      'role': role,
+      'preferredLanguage': preferredLanguage.trim().isEmpty
+          ? 'en'
+          : preferredLanguage.trim(),
+      'accountStatus': 'active',
+      'photoUrl': firebaseUser.photoURL?.trim() ?? '',
+      'createdAtMillis': now,
+      'updatedAtMillis': now,
+    }, SetOptions(merge: true));
   }
 
   Future<void> updatePreferredLanguage(String code) async {
@@ -160,15 +147,11 @@ class UserService {
       return;
     }
 
-    await _userDocument(user.uid).set(
-      {
-        'preferredLanguage': code,
-        'updatedAtMillis': DateTime.now().millisecondsSinceEpoch,
-      },
-      SetOptions(merge: true),
-    );
+    await _userDocument(user.uid).set({
+      'preferredLanguage': code,
+      'updatedAtMillis': DateTime.now().millisecondsSinceEpoch,
+    }, SetOptions(merge: true));
   }
-
 
   bool isAuthorizedAdminEmail(String email) {
     return adminEmails.contains(email.trim().toLowerCase());
@@ -178,12 +161,7 @@ class UserService {
     final snapshot = await _firestore.collection('users').get();
 
     final users = snapshot.docs
-        .map(
-          (doc) => UserProfile.fromMap(
-            doc.data(),
-            uid: doc.id,
-          ),
-        )
+        .map((doc) => UserProfile.fromMap(doc.data(), uid: doc.id))
         .toList();
 
     users.sort((a, b) {
@@ -194,9 +172,7 @@ class UserService {
         return aAdmin.compareTo(bAdmin);
       }
 
-      return a.fullName.toLowerCase().compareTo(
-            b.fullName.toLowerCase(),
-          );
+      return a.fullName.toLowerCase().compareTo(b.fullName.toLowerCase());
     });
 
     return users;
@@ -209,13 +185,10 @@ class UserService {
     final safeStatus = status.trim().toLowerCase();
 
     if (safeStatus != 'active' && safeStatus != 'suspended') {
-      throw ArgumentError(
-        'Account status must be active or suspended.',
-      );
+      throw ArgumentError('Account status must be active or suspended.');
     }
 
-    if (profile.isAdmin ||
-        isAuthorizedAdminEmail(profile.email)) {
+    if (profile.isAdmin || isAuthorizedAdminEmail(profile.email)) {
       throw StateError(
         'Administrator accounts cannot be suspended from this screen.',
       );
@@ -226,5 +199,4 @@ class UserService {
       'updatedAtMillis': DateTime.now().millisecondsSinceEpoch,
     });
   }
-
 }

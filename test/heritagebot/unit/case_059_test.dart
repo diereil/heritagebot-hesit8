@@ -115,7 +115,7 @@ void main() {
       'cards=${cards.values.toList()}',
     );
 
-    // ---- Expected result (unchanged from the original CASE-059) ---------
+    
     expect(
       observed['submissionDeleted'],
       equals(true),

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="referrer" content="no-referrer" />
+<meta http-equiv="Cache-Control" content="no-store" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://identitytoolkit.googleapis.com; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+<title>Reset HeritageBot Password</title>
+<style>
+  :root{color-scheme:light;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f9f5ea;color:#2d1c14}
+  *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}
+  main{width:min(100%,460px);background:#fff;border:1px solid #e6d7b8;border-radius:20px;padding:28px;box-shadow:0 12px 40px #22171014}
+  h1{font-size:1.55rem;margin:0 0 10px}p{line-height:1.5;color:#65564b}
+  label{display:block;font-weight:650;margin:19px 0 7px}
+  input{display:block;width:100%;font:inherit;padding:12px 13px;border:1px solid #baa88e;border-radius:10px;background:white;color:#241c14}
+  input:focus{outline:3px solid #dbc28f}button{width:100%;padding:14px;margin-top:24px;border:0;border-radius:12px;background:#caa054;color:#23160e;font:inherit;font-weight:750;cursor:pointer}
+  button:disabled{opacity:.6;cursor:wait}.message{min-height:24px;margin-top:18px;font-weight:620}.error{color:#a02f2f}.success{color:#176039}.muted{font-size:.88rem}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="heading">Reset your HeritageBot password</h1>
+  <p id="instructions">Enter a new password and confirm it. Your email link is verified by Firebase Authentication before the password is changed.</p>
+  <p class="muted" id="account" aria-live="polite"></p>
+  <form id="resetForm" novalidate>
+    <label for="password" id="passwordLabel">New password</label>
+    <input type="password" id="password" autocomplete="new-password" minlength="8" maxlength="256" required />
+    <label for="confirmation" id="confirmationLabel">Confirm new password</label>
+    <input type="password" id="confirmation" autocomplete="new-password" minlength="8" maxlength="256" required />
+    <button type="submit" id="submitButton" disabled>Confirm password reset</button>
+  </form>
+  <p id="status" class="message" role="status" aria-live="polite"></p>
+</main>
+<script>
+'use strict';
+// This static page does NOT send mail or store passwords. Firebase issues and
+// verifies the single-use action code contained in the emailed reset link.
+const translations = {
+ en:['Reset your HeritageBot password','Enter and confirm your new password. Your email link is verified by Firebase.','New password','Confirm new password','Confirm password reset','Both passwords must match.','Use at least 8 characters.','The reset link is invalid or expired. Request a new email from HeritageBot.','Password changed. You can sign in to HeritageBot with your new password.','Please check your internet connection and try again.','Updating password...'],
+ fil:['I-reset ang password ng HeritageBot','Ilagay at kumpirmahin ang bagong password. Sinusuri ng Firebase ang link sa email.','Bagong password','Kumpirmahin ang bagong password','Kumpirmahin ang pag-reset','Dapat magkatugma ang dalawang password.','Gumamit ng hindi bababa sa 8 karakter.','Hindi wasto o nag-expire ang link. Humiling ng bagong email.','Napalitan ang password. Maaari ka nang mag-sign in sa HeritageBot.','Suriin ang internet at subukang muli.','Binabago ang password...'],
+ ja:['HeritageBotのパスワードを再設定','新しいパスワードを入力して確認してください。メールのリンクはFirebaseが検証します。','新しいパスワード','新しいパスワードを確認','パスワードの再設定を確定','パスワードが一致しません。','8文字以上入力してください。','リンクが無効か期限切れです。HeritageBotから再送信してください。','パスワードを変更しました。HeritageBotにログインできます。','インターネット接続を確認して再試行してください。','パスワードを更新しています...'],
+ ko:['HeritageBot 비밀번호 재설정','새 비밀번호를 입력하고 확인하세요. Firebase가 이메일 링크를 검증합니다.','새 비밀번호','새 비밀번호 확인','비밀번호 재설정 확인','비밀번호가 일치하지 않습니다.','8자 이상 입력하세요.','링크가 유효하지 않거나 만료되었습니다. 새 이메일을 요청하세요.','비밀번호가 변경되었습니다. HeritageBot에 로그인할 수 있습니다.','인터넷 연결을 확인하고 다시 시도하세요.','비밀번호를 변경하는 중...'],
+ zh:['重置HeritageBot密码','输入并确认新密码。Firebase会验证邮件中的链接。','新密码','确认新密码','确认重置密码','两次密码不一致。','请输入至少8个字符。','链接无效或已过期。请重新获取邮件。','密码修改成功。现在可以登录HeritageBot。','请检查网络连接并重试。','正在修改密码...'],
+ nl:['HeritageBot-wachtwoord opnieuw instellen','Voer het nieuwe wachtwoord tweemaal in. Firebase controleert de e-maillink.','Nieuw wachtwoord','Bevestig nieuw wachtwoord','Wachtwoordreset bevestigen','De wachtwoorden komen niet overeen.','Gebruik minstens 8 tekens.','De link is ongeldig of verlopen. Vraag een nieuwe e-mail aan.','Wachtwoord gewijzigd. Je kunt nu inloggen op HeritageBot.','Controleer je internetverbinding en probeer opnieuw.','Wachtwoord wijzigen...'],
+ es:['Restablecer contraseña de HeritageBot','Escribe y confirma tu contraseña nueva. Firebase verificará el enlace del correo.','Nueva contraseña','Confirmar nueva contraseña','Confirmar restablecimiento','Las contraseñas no coinciden.','Usa al menos 8 caracteres.','El enlace no es válido o ha caducado. Solicita otro correo.','Contraseña cambiada. Ya puedes iniciar sesión en HeritageBot.','Comprueba tu conexión e inténtalo de nuevo.','Cambiando la contraseña...']
+};
+const params = new URLSearchParams(location.search);
+const browserLang=(navigator.language||'en').split('-')[0].toLowerCase();
+const code=(params.get('lang')||browserLang).toLowerCase().split('-')[0];
+const language=code==='tl'?'fil':(code.startsWith('zh')?'zh':code);
+const t=translations[language]||translations.en;
+document.documentElement.lang=language;
+const ids=['heading','instructions','passwordLabel','confirmationLabel','submitButton'];
+ids.forEach((id,i)=>document.getElementById(id).textContent=t[i]);
+const status=document.getElementById('status');
+const form=document.getElementById('resetForm');
+const button=document.getElementById('submitButton');
+const secret=params.get('oobCode');
+const key=params.get('apiKey');
+const mode=params.get('mode');
+const endpoint='https://identitytoolkit.googleapis.com/v1/accounts:resetPassword';
+function report(index,isError=true){status.textContent=t[index];status.className='message '+(isError?'error':'success');}
+async function firebaseReset(data){
+ const response=await fetch(endpoint+'?key='+encodeURIComponent(key),{
+  method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(data),cache:'no-store',referrerPolicy:'no-referrer'
+ });
+ if(!response.ok)throw new Error('AUTH_RESET_FAILED');
+ return response.json();
+}
+async function prepare(){
+ if(mode!=='resetPassword'||!secret||!key){report(7);return;}
+ try{
+  const result=await firebaseReset({oobCode:secret});
+  const email=typeof result.email==='string'?result.email:'';
+  if(email)document.getElementById('account').textContent=email;
+  button.disabled=false;
+ }catch(_){report(7);}
+}
+form.addEventListener('submit',async(e)=>{
+ e.preventDefault();if(button.disabled)return;
+ const password=document.getElementById('password').value;
+ const confirm=document.getElementById('confirmation').value;
+ if(password.length<8){report(6);return;}
+ if(password!==confirm){report(5);return;}
+ button.disabled=true;status.textContent=t[10];status.className='message';
+ try{
+  await firebaseReset({oobCode:secret,newPassword:password});
+  document.getElementById('password').value='';
+  document.getElementById('confirmation').value='';
+  form.hidden=true;report(8,false);
+ }catch(_){report(7);button.disabled=false;}
+});
+prepare();
+</script>
+</body>
+</html>

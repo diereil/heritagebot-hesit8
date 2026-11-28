@@ -134,7 +134,7 @@ void main() {
       'cards=${cards.values.toList()}\nstored=${storedSubmissions(backend)}',
     );
 
-    // ---- Expected result (unchanged from the original CASE-063) ---------
+    
     expect(
       observed['reviewFeedbackVisible'],
       equals(true),

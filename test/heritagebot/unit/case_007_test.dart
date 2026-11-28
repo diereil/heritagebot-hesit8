@@ -49,7 +49,7 @@ void main() {
     expect(backend.auth.accountByEmail(kEmail), isNull);
 
     // STEP 2: Open the real app entry (AuthGate -> LoginSignupScreen).
-    await tester.pumpWidget(const MaterialApp(home: app.AuthGate()));
+    await tester.pumpWidget(testAppShell(home: app.AuthGate()));
     await pumpUntilFound(tester, find.byType(app.LoginSignupScreen));
 
     // STEP 3: Switch to sign-up mode with the real toggle button.

@@ -54,6 +54,7 @@ import 'package:heritagebot/models/user_profile.dart';
 import 'package:heritagebot/services/user_service.dart';
 
 import '../support/fake_firebase_platform.dart';
+import '../support/heritagebot_test_harness.dart' show runningOnDevice, testAppShell, unmountApp;
 
 // Dummy in-memory administrator account (NOT a real Firebase user).
 const String kAdminUid = 'case006-admin-uid';
@@ -127,9 +128,11 @@ void main() {
     'CASE-006 - Valid administrator credentials: login succeeds and opens '
     'the authorized Administrator Dashboard',
     (WidgetTester tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 2.75;
-      addTearDown(tester.view.reset);
+      if (!runningOnDevice) {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 2.75;
+        addTearDown(tester.view.reset);
+      }
 
       // STEP 1: Preconditions - logged out, and the dummy admin is NOT on
       // the real email allowlist (so routing must come from the role field).
@@ -145,7 +148,7 @@ void main() {
       );
 
       // STEP 2: Open the REAL HeritageBot AuthGate -> LoginSignupScreen.
-      await tester.pumpWidget(const MaterialApp(home: app.AuthGate()));
+      await tester.pumpWidget(testAppShell(home: app.AuthGate()));
       await pumpUntilFound(tester, find.byType(app.LoginSignupScreen));
       expect(find.byType(app.AdminShell), findsNothing);
       expect(find.byType(app.MainShell), findsNothing);
@@ -266,8 +269,7 @@ void main() {
         UserRoles.admin,
       );
 
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(seconds: 5));
+      await unmountApp(tester);
     },
   );
 }

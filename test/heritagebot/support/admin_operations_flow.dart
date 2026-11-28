@@ -484,7 +484,7 @@ Future<void> waitForSettings(WidgetTester tester) async {
 Finder languageCheckbox(String languageName) => find.descendant(
   of: settingsScreen,
   matching: find.byWidgetPredicate(
-    (w) => w is CheckboxListTile && w.title is Text && (w.title as Text).data == languageName,
+    (w) => w is CheckboxListTile && labelOf(w.title) == languageName,
   ),
   skipOffstage: false,
 );
@@ -502,7 +502,7 @@ Future<Map<String, ({bool checked, bool enabled})>> languageCheckboxStates(
     for (final tile in tester.widgetList<CheckboxListTile>(
       find.descendant(of: settingsScreen, matching: find.byType(CheckboxListTile)),
     )) {
-      final name = tile.title is Text ? (tile.title as Text).data ?? '' : '';
+      final name = labelOf(tile.title) ?? '';
       states[name] = (checked: tile.value == true, enabled: tile.onChanged != null);
     }
     if (position.pixels >= position.maxScrollExtent) break;
@@ -528,8 +528,7 @@ Finder get notificationSwitch => find.descendant(
   matching: find.byWidgetPredicate(
     (w) =>
         w is SwitchListTile &&
-        w.title is Text &&
-        (w.title as Text).data == 'Notification Settings',
+        labelOf(w.title) == 'Notification Settings',
   ),
 );
 

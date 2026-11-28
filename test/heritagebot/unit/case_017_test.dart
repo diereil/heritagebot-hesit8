@@ -65,6 +65,10 @@ void main() {
     await tester.pump();
 
     await tapVisible(tester, find.text('Save New Password'));
+
+    // Confirm the change in the real confirmation dialog.
+    await pumpUntilFound(tester, find.text('Confirm password change'));
+    await tapVisible(tester, find.text('Confirm'));
     await pumpUntilFound(tester, find.byType(SnackBar));
     await pumpFor(tester, const Duration(seconds: 1));
 

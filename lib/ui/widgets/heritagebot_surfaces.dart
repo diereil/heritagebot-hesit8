@@ -28,9 +28,9 @@ class _SoftEntrance extends StatelessWidget {
 
 class SectionTitle extends StatelessWidget {
   final String title;
-  final String? subtitle;
+  final String subtitle;
 
-  const SectionTitle({super.key, required this.title, this.subtitle});
+  const SectionTitle({super.key, required this.title, required this.subtitle});
 
   @override
   Widget build(BuildContext context) {
@@ -64,20 +64,18 @@ class SectionTitle extends StatelessWidget {
               ),
             ],
           ),
-          if (subtitle != null && subtitle!.trim().isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Padding(
-              padding: const EdgeInsets.only(left: 16),
-              child: Text(
-                subtitle!,
-                style: const TextStyle(
-                  color: AppColors.textMuted,
-                  height: 1.5,
-                  fontWeight: FontWeight.w500,
-                ),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.only(left: 16),
+            child: Text(
+              subtitle,
+              style: const TextStyle(
+                color: AppColors.textMuted,
+                height: 1.5,
+                fontWeight: FontWeight.w500,
               ),
             ),
-          ],
+          ),
         ],
       ),
     );
@@ -235,7 +233,7 @@ class HeritageHomeHero extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 248,
+      height: 300.0 + (description.length / 3).clamp(55.0, 210.0).toDouble(),
       width: double.infinity,
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
@@ -337,8 +335,6 @@ class HeritageHomeHero extends StatelessWidget {
                   constraints: const BoxConstraints(maxWidth: 330),
                   child: Text(
                     description,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       color: AppColors.warmWhite,
                       height: 1.42,
@@ -418,8 +414,6 @@ class HeritageActionCard extends StatelessWidget {
                     const SizedBox(height: 4),
                     Text(
                       subtitle,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: AppColors.textMuted,
                         height: 1.35,

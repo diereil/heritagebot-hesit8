@@ -43,6 +43,7 @@ import 'package:heritagebot/main.dart' as app;
 import 'package:heritagebot/models/user_profile.dart';
 
 import '../support/fake_firebase_platform.dart';
+import '../support/heritagebot_test_harness.dart' show pumpUntilFound, runningOnDevice, testAppShell, unmountApp;
 
 // Dummy in-memory test account (NOT a real Firebase user).
 const String kTouristUid = 'case005-tourist-uid';
@@ -55,19 +56,6 @@ const String kIncorrectPassword = 'WrongPass999!';
 
 late FakeFirebaseAuthPlatform fakeAuth;
 late FakeFirebaseFirestorePlatform fakeFirestore;
-
-/// Pumps frames (letting real async work complete) until [finder] matches.
-Future<void> pumpUntilFound(
-  WidgetTester tester,
-  Finder finder, {
-  int maxPumps = 100,
-}) async {
-  for (var i = 0; i < maxPumps; i++) {
-    await tester.pump(const Duration(milliseconds: 50));
-    if (finder.evaluate().isNotEmpty) return;
-  }
-  fail('Widget did not appear after $maxPumps pumps: $finder');
-}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -117,9 +105,11 @@ void main() {
     'CASE-005 - Incorrect password: login is rejected, credential error is '
     'shown, Tourist Home Page does not open',
     (WidgetTester tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 2.75;
-      addTearDown(tester.view.reset);
+      if (!runningOnDevice) {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 2.75;
+        addTearDown(tester.view.reset);
+      }
 
       // STEP 1: Precondition - no signed-in user.
       expect(
@@ -129,7 +119,7 @@ void main() {
       );
 
       // STEP 2: Open the REAL HeritageBot AuthGate -> LoginSignupScreen.
-      await tester.pumpWidget(const MaterialApp(home: app.AuthGate()));
+      await tester.pumpWidget(testAppShell(home: app.AuthGate()));
       await pumpUntilFound(tester, find.byType(app.LoginSignupScreen));
       expect(find.byType(app.MainShell), findsNothing);
 
@@ -213,8 +203,7 @@ void main() {
       expect(fakeAuth.signInCalls, hasLength(1),
           reason: 'No automatic retry or extra sign-in should occur.');
 
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(seconds: 5));
+      await unmountApp(tester);
     },
   );
 }

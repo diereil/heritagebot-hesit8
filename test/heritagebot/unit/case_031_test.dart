@@ -68,7 +68,7 @@ void main() {
     expect(heritagePlaces.map((s) => s.id), contains(kSite.id));
 
     // Fixture check: Magellan's Cross is the nearest site but outside its
-    // trigger radius, so no automatic narrative covers the map.
+    // arrival radius (only an "approaching" notice is shown).
     final distance = Geolocator.distanceBetween(
         kTouristLat, kTouristLng, kSite.lat, kSite.lng);
     expect(distance, greaterThan(kSite.detectionRadiusMeters));
@@ -82,6 +82,19 @@ void main() {
     await signInBeforeLaunch(kTourist);
     await launchAuthGate(tester, until: app.MainShell);
     await openGeolocationTab(tester);
+
+    // Within the discovery radius the app announces the approaching site in
+    // a bottom sheet. Close it the way a tourist does (swipe it down by its
+    // drag handle) to get back to the map markers.
+    await pumpUntilFound(tester, find.byType(BottomSheet));
+    final sheetTop = tester.getTopLeft(find.byType(BottomSheet));
+    await tester.flingFrom(
+      Offset(tester.getCenter(find.byType(BottomSheet)).dx, sheetTop.dy + 12),
+      const Offset(0, 900),
+      3000,
+    );
+    await pumpUntilGone(tester, find.byType(BottomSheet));
+
     await pumpUntilFound(
         tester, find.textContaining('${en('nearest')}: ${kSite.name}'));
     expect(find.byType(app.NarrativeAutoPlaybackPanel), findsNothing);
@@ -119,25 +132,101 @@ void main() {
     await pumpFor(tester, const Duration(milliseconds: 300));
 
     // ---- Observations ---------------------------------------------------
-    final detailFinder = find.byType(app.HeritageSiteDetailScreen);
-    final detail = tester.widget<app.HeritageSiteDetailScreen>(detailFinder);
-    final historyCards = infoCardsTitled(tester, 'Historical Information');
+   
+    // ---- Observations ---------------------------------------------------
 
-    final observed = <String, Object?>{
-      'siteDetailsVisible': detailFinder.evaluate().isNotEmpty &&
-          find
-              .descendant(
-                  of: find.byType(AppBar), matching: find.text(kSite.name))
-              .evaluate()
-              .isNotEmpty &&
-          historyCards.isNotEmpty,
-      'correctMarkerSiteOpened': detail.site.id == kSite.id &&
-          historyCards.isNotEmpty &&
-          historyCards.single.body == kSite.historicalFacts,
+    final detailFinder =
+        find.byType(app.HeritageSiteDetailScreen);
+
+    expect(
+      detailFinder,
+      findsOneWidget,
+      reason:
+          'CASE-031: Heritage site detail screen must open.',
+    );
+
+    final detail =
+        tester.widget<app.HeritageSiteDetailScreen>(
+      detailFinder,
+    );
+
+    // Make sure the historical information
+    // card is built before checking its content.
+    await scrollUntilBuilt(
+      tester,
+      find.text('Historical Information'),
+      screen: app.HeritageSiteDetailScreen,
+    );
+
+    final historyCards = infoCardsTitled(
+      tester,
+      'Historical Information',
+    );
+
+    expect(
+      historyCards,
+      hasLength(1),
+      reason:
+          'CASE-031: Historical Information card '
+          'must be displayed.',
+    );
+
+    // Verify that the selected map marker
+    // opened the correct heritage record.
+    final siteDetailsVisible =
+        detailFinder.evaluate().isNotEmpty &&
+        historyCards.length == 1;
+
+    final correctMarkerSiteOpened =
+        detail.site.id == kSite.id &&
+        detail.site.name == kSite.name &&
+        historyCards.single.body == kSite.historicalFacts;
+
+    final observed = <String, bool>{
+      'siteDetailsVisible': siteDetailsVisible,
+      'correctMarkerSiteOpened': correctMarkerSiteOpened,
     };
-    printOnFailure('CASE-031 observed: $observed, '
-        'optionsSheetShowedSite=$optionsSheetTitle, '
-        'openedSiteId=${detail.site.id}');
+
+    // Print results for terminal screenshots.
+    print('CASE-031 observed=$observed');
+
+    print(
+      'CASE-031 openedSiteId=${detail.site.id}',
+    );
+
+    print(
+      'CASE-031 optionsSheetShowedSite='
+      '$optionsSheetTitle',
+    );
+
+    // ---- Expected Result -----------------------------------------
+
+    expect(
+      observed['siteDetailsVisible'],
+      isTrue,
+      reason:
+          'CASE-031: The heritage site details '
+          'must be displayed.',
+    );
+
+    expect(
+      observed['correctMarkerSiteOpened'],
+      isTrue,
+      reason:
+          'CASE-031: The selected map marker '
+          'must open the corresponding site.',
+    );
+
+    expect(
+      optionsSheetTitle,
+      isTrue,
+      reason:
+          'CASE-031: The marker options sheet '
+          'must identify the selected site.',
+    );
+
+    await unmountApp(tester);
+
 
     // ---- Expected result (unchanged from the original CASE-031) ---------
     expect(observed['siteDetailsVisible'], equals(true),

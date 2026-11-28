@@ -46,6 +46,7 @@ dev_dependencies:
   integration_test:
     sdk: flutter
 
+  image_picker_platform_interface: any
 flutter:
   uses-material-design: true
 

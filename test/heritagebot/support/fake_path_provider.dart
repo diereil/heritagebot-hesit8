@@ -42,7 +42,12 @@ class FakePathProviderPlatform extends PathProviderPlatform {
 
   int documentsPathRequests = 0;
 
+  /// Every storage-location request (documents, external, temporary). On
+  /// Android the app asks for external storage first.
+  int storageRequests = 0;
+
   void _ensureAvailable() {
+    storageRequests++;
     if (!storageAvailable) {
       throw PlatformException(
         code: 'unavailable',
@@ -63,6 +68,14 @@ class FakePathProviderPlatform extends PathProviderPlatform {
     _ensureAvailable();
     return null;
   }
+
+  /// Cache / support folders (used e.g. by the app's image cache). Not part
+  /// of the backup feature, so they are always available.
+  @override
+  Future<String?> getApplicationCachePath() async => Directory.systemTemp.path;
+
+  @override
+  Future<String?> getApplicationSupportPath() async => documentsDirectory.path;
 
   @override
   Future<String?> getTemporaryPath() async {

@@ -53,20 +53,6 @@ class CommunitySubmissionService {
     required List<String> videoUrls,
   }) async {
     final user = _currentUser;
-    final safeTitle = title.trim();
-    final safeStory = story.trim();
-
-    if (safeTitle.length < 5) {
-      throw ArgumentError(
-        'Please enter a clear story title with at least 5 characters.',
-      );
-    }
-
-    if (safeStory.length < 80) {
-      throw ArgumentError(
-        'Please write at least 80 characters of meaningful heritage content before submitting.',
-      );
-    }
 
     final reference = _collection.doc(submissionId);
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -82,8 +68,8 @@ class CommunitySubmissionService {
       contributorEmail: user.email?.trim() ?? '',
       heritagePlaceId: heritagePlaceId,
       heritagePlaceName: heritagePlaceName,
-      title: safeTitle,
-      story: safeStory,
+      title: title.trim(),
+      story: story.trim(),
       status: CommunitySubmissionStatus.pending,
       adminFeedback: '',
       imageUrls: imageUrls,
@@ -123,15 +109,13 @@ class CommunitySubmissionService {
     final safeTitle = title.trim();
     final safeStory = story.trim();
 
-    if (safeTitle.length < 5) {
-      throw ArgumentError(
-        'Please enter a clear story title with at least 5 characters.',
-      );
+    if (safeTitle.length < 3) {
+      throw ArgumentError('Please enter a story title.');
     }
 
-    if (safeStory.length < 80) {
+    if (safeStory.length < 20) {
       throw ArgumentError(
-        'Please write at least 80 characters of meaningful heritage content before saving.',
+        'Please write a more complete heritage story before saving.',
       );
     }
 
@@ -165,18 +149,19 @@ class CommunitySubmissionService {
     await _collection.doc(submission.id).delete();
   }
 
+  /// Removes a community submission from the administrator review screen.
+  ///
+  /// Firestore Security Rules enforce that reviewed/approved stories can
+  /// only be deleted by an authorized administrator. This retains the
+  /// method called by the existing Admin review UI.
   Future<void> deleteSubmissionAsAdmin(String submissionId) async {
-    _currentUser;
+    _currentUser; // Require an authenticated account.
 
-    final safeId = submissionId.trim();
-    if (safeId.isEmpty) {
-      throw ArgumentError('Submission ID is missing.');
+    if (submissionId.trim().isEmpty) {
+      throw ArgumentError('Submission ID is required.');
     }
 
-    // Firestore security rules remain the final authority. Only an
-    // authenticated HeritageBot administrator is allowed to delete any
-    // community submission.
-    await _collection.doc(safeId).delete();
+    await _collection.doc(submissionId).delete();
   }
 
   Future<List<CommunitySubmission>> getApprovedSubmissions() async {
@@ -213,6 +198,11 @@ class CommunitySubmissionService {
     return submissions;
   }
 
+  /// Review a submission and write its contributor bell notification atomically.
+  ///
+  /// Both records are stored through the signed-in administrator's Firestore
+  /// client, so Firebase Spark works without Cloud Functions or Gmail SMTP.
+  /// The matching Firestore Security Rules must be published first.
   Future<void> reviewSubmission({
     required String submissionId,
     required String status,
@@ -225,10 +215,48 @@ class CommunitySubmissionService {
       throw ArgumentError('Review status must be approved or rejected.');
     }
 
-    await _collection.doc(submissionId).update({
-      'status': status,
-      'adminFeedback': adminFeedback.trim(),
-      'updatedAtMillis': DateTime.now().millisecondsSinceEpoch,
+    final submissionRef = _collection.doc(submissionId);
+    final feedback = adminFeedback.trim();
+
+    await _firestore.runTransaction<void>((transaction) async {
+      // Every document read must be before the transaction's writes.
+      final snapshot = await transaction.get(submissionRef);
+      if (!snapshot.exists || snapshot.data() == null) {
+        throw StateError('The community story no longer exists.');
+      }
+      final current = snapshot.data()!;
+      final previousStatus = current['status']?.toString() ?? '';
+      final contributorId = current['contributorId']?.toString().trim() ?? '';
+      final title = current['title']?.toString().trim() ?? '';
+      if (contributorId.isEmpty) {
+        throw StateError('Cannot notify a story without a contributor.');
+      }
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      transaction.update(submissionRef, {
+        'status': status,
+        'adminFeedback': feedback,
+        'updatedAtMillis': now,
+      });
+
+      // Only an actual status change creates a new notification.
+      // This stops repeated reviews or feedback-only edits from spamming users.
+      if (previousStatus != status) {
+        final noticeRef = _firestore
+            .collection('contributor_notifications')
+            .doc(contributorId)
+            .collection('items')
+            .doc();
+        transaction.set(noticeRef, {
+          'submissionId': submissionId,
+          'storyTitle': title.isEmpty ? 'Heritage story' : title,
+          'status': status,
+          'adminFeedback': feedback,
+          'createdAtMillis': now,
+          'isRead': false,
+          'readAtMillis': 0,
+        });
+      }
     });
   }
 }

@@ -51,14 +51,8 @@ class HeritageBotTheme {
           color: AppColors.textPrimary,
           fontWeight: FontWeight.w700,
         ),
-        bodyLarge: TextStyle(
-          color: AppColors.textPrimary,
-          height: 1.48,
-        ),
-        bodyMedium: TextStyle(
-          color: AppColors.textMuted,
-          height: 1.48,
-        ),
+        bodyLarge: TextStyle(color: AppColors.textPrimary, height: 1.48),
+        bodyMedium: TextStyle(color: AppColors.textMuted, height: 1.48),
       ),
       appBarTheme: const AppBarTheme(
         backgroundColor: AppColors.deepBrown,
@@ -95,7 +89,10 @@ class HeritageBotTheme {
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: AppColors.surface,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 17, vertical: 17),
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 17,
+          vertical: 17,
+        ),
         labelStyle: const TextStyle(
           color: AppColors.textMuted,
           fontWeight: FontWeight.w600,
@@ -126,7 +123,9 @@ class HeritageBotTheme {
           foregroundColor: AppColors.deepBrown,
           elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
           textStyle: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
         ),
       ),
@@ -135,7 +134,9 @@ class HeritageBotTheme {
           backgroundColor: AppColors.gold,
           foregroundColor: AppColors.deepBrown,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
           textStyle: const TextStyle(fontWeight: FontWeight.w800),
         ),
       ),
@@ -145,7 +146,9 @@ class HeritageBotTheme {
           backgroundColor: AppColors.surface,
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 15),
           side: const BorderSide(color: AppColors.line),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+          ),
           textStyle: const TextStyle(fontWeight: FontWeight.w700),
         ),
       ),
@@ -220,7 +223,9 @@ class HeritageBotTheme {
         ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       ),
-      progressIndicatorTheme: const ProgressIndicatorThemeData(color: AppColors.gold),
+      progressIndicatorTheme: const ProgressIndicatorThemeData(
+        color: AppColors.gold,
+      ),
     );
   }
 }

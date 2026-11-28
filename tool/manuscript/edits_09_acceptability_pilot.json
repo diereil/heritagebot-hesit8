@@ -1,0 +1,22 @@
+[
+ {
+  "find": "were the top-rated features, and both groups found HeritageBot highly acceptable (WM = 4.58; 4.57). These findings indicate",
+  "replace": "were the top-rated features, with the level of acceptability of HeritageBot still to be confirmed during the pilot deployment. These findings indicate"
+ },
+ {
+  "find": "the mechanisms or techniques of the proposed system, its top or key features, and its level of acceptability. Figures and tables",
+  "replace": "the mechanisms or techniques of the proposed system, and its top or key features, with its level of acceptability still to be confirmed during the pilot deployment. Figures and tables"
+ },
+ {
+  "find": "The study concludes that HeritageBot is a feasible and acceptable system that responds",
+  "replace": "The study concludes that HeritageBot is a feasible system that responds"
+ },
+ {
+  "find": "With its high level of acceptability among both tourists and community contributors, the system shows strong potential",
+  "replace": "With its level of acceptability still to be confirmed during the pilot deployment, the strong support of both tourists and community contributors for its mechanisms and features shows that the system has strong potential"
+ },
+ {
+  "find": "This pilot deployment will evaluate the functionality, reliability, and acceptability of the system among actual tourists and community contributors,",
+  "replace": "This pilot deployment will confirm the level of acceptability of the system and evaluate its functionality and reliability among actual tourists and community contributors,"
+ }
+]

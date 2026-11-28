@@ -1,42 +1,154 @@
-import 'package:flutter_test/flutter_test.dart';
-import '../support/heritagebot_test_adapter.dart';
 
-// INT-012 — Historical Data + Vector Database / Prepare and index historical chunks
+// HERITAGEBOT - INTEGRATION TEST INT-012
+//
 // Proponent: AI Knowledge Base / System Team
-// Test description: Prepare and index historical chunks
-// Expected result: Embeddings are linked to correct source and site
-// NOTE: Connect the adapter to actual HeritageBot code before recording a PASS.
+// Module: Historical Data + Vector Database
+// Unit: Prepare and Index Historical Chunks
+// Description: Prepare and index historical chunks
+// Expected: Embeddings linked to correct source and site
+//
+// Uses real KnowledgeBaseService.addContent().
+// Mock Firebase and Gemini.
+//
+// SCOPE:
+// Tests content-record indexing and vector storage.
+// Does not claim a separate paragraph-chunk
+// collection is implemented.
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+
+import 'package:heritagebot/main.dart' as app;
+import 'package:heritagebot/services/gemini_embedding_service.dart';
+import 'package:heritagebot/services/knowledge_base_service.dart';
+
+import '../support/admin_operations_flow.dart';
+import '../support/int_011_015_rag_support.dart';
+
+late HeritageBotTestBackend backend;
 
 void main() {
-  final adapter = createHeritageBotTestAdapter();
-
-  test('INT-012 - Prepare and index historical chunks', () async {
-    final scenario = HeritageBotScenario(
-      id: 'INT-012',
-      kind: 'integration',
-      module: 'Historical Data + Vector Database',
-      unit: 'Prepare and index historical chunks',
-      proponent: 'AI Knowledge Base / System Team',
-      description: 'Prepare and index historical chunks',
-      expectedResult: 'Embeddings are linked to correct source and site',
-      precondition: 'Verified source data exists',
-      inputs: const <String, Object?>{
-        'fixtureId': 'INT-012',
-      },
+  setUpAll(() async {
+    backend = await HeritageBotTestBackend.install(
+      accounts: [kRagTourist],
     );
+  });
 
-    // The adapter must execute real app code / observe real UI or backend state.
-    final observed = await adapter!.execute(scenario);
+  setUp(() async {
+    await backend.reset();
+    await setUpRagSites(backend);
+  });
 
+  testWidgets(
+    'INT-012 - Prepare and index historical chunks',
+    (tester) async {
       expect(
-        observed['historicalChunksIndexed'],
-        equals(true),
-        reason: 'INT-012: historicalChunksIndexed does not match the real system result',
+        app.geminiApiKey,
+        equals('heritagebot-test-gemini-key'),
       );
-      expect(
-        observed['embeddingSiteLinksCorrect'],
-        equals(true),
-        reason: 'INT-012: embeddingSiteLinksCorrect does not match the real system result',
-      );
-  }, skip: adapter == null ? 'Not connected to real HeritageBot implementation' : false);
+
+      final mock = RagGeminiMock();
+
+      try {
+        await http.runWithClient(() async {
+          // STEP 1: Authenticate the test tourist.
+          await signInBeforeLaunch(kRagTourist);
+
+          // STEP 2: Use real KnowledgeBaseService.
+          final service = KnowledgeBaseService(
+            geminiApiKey: app.geminiApiKey,
+          );
+
+          // STEP 3: Add historical content.
+          // Real service generates the embedding.
+          await service.addContent(
+            siteId: kMagellansCross.id,
+            siteName: kMagellansCross.name,
+            title: kRagTitle,
+            content: kRagContent,
+            sourceTitle: kRagSource,
+            sourceUrl: kRagUrl,
+            category: 'historical_background',
+            languageCode: 'en',
+            isApproved: true,
+          );
+
+          // STEP 4: Read stored Firestore data.
+          final snapshot = await FirebaseFirestore.instance
+              .collection('historical_contents')
+              .get();
+
+          final matches = snapshot.docs
+              .where(
+                (doc) =>
+                    doc.data()['title'] == kRagTitle,
+              )
+              .toList();
+
+          final record = matches.length == 1
+              ? matches.single.data()
+              : null;
+
+          // STEP 5: Verify the vector.
+          final storedEmbedding = record?['embedding'];
+
+          final embedded =
+              storedEmbedding is List &&
+              storedEmbedding.length ==
+                  GeminiEmbeddingService.outputDimensions &&
+              storedEmbedding.every(
+                (item) => item is num,
+              );
+
+          // STEP 6: Verify indexing and association.
+          final observed = <String, bool>{
+            'historicalChunksIndexed':
+                matches.length == 1 &&
+                embedded &&
+                mock.embedCalls >= 1 &&
+                mock.embeddingBodies.any(
+                  (body) =>
+                      body.contains(kRagContent),
+                ),
+
+            'embeddingSiteLinksCorrect':
+                record?['siteId'] == kMagellansCross.id &&
+                record?['siteName'] == kMagellansCross.name &&
+                record?['content'] == kRagContent &&
+                record?['sourceTitle'] == kRagSource &&
+                record?['sourceUrl'] == kRagUrl &&
+                record?['isApproved'] == true &&
+                record?['embeddingModel'] ==
+                    GeminiEmbeddingService.modelName,
+          };
+
+          printOnFailure(
+            'INT-012 observed=$observed\n'
+            'record=${record?.keys.toList()}\n'
+            'embeddingCalls=${mock.embedCalls}',
+          );
+
+          // ORIGINAL EXPECTED RESULTS
+          expect(
+            observed['historicalChunksIndexed'],
+            isTrue,
+            reason:
+                'INT-012: Historical content must '
+                'be indexed with an embedding.',
+          );
+
+          expect(
+            observed['embeddingSiteLinksCorrect'],
+            isTrue,
+            reason:
+                'INT-012: Embedding must belong '
+                'to the correct source and site.',
+          );
+        }, () => mock.client);
+      } finally {
+        mock.client.close();
+      }
+    },
+  );
 }

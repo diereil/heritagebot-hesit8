@@ -1,0 +1,70 @@
+[
+ {
+  "find": "Network design refers to the planned structure of data communication between the system’s major components. It shows how the client applications, internet service, cloud application server, database, AI/RAG service, and vector database connect to support the operation of HeritageBot. In this network design, the admin panel, tourist mobile application, and community contributor mobile application first connect through the internet service before reaching the cloud application server. This means that users do not directly access the cloud server, because the internet service serves as the access path for all user requests. The cloud application server then processes requests such as account access, heritage site viewing, community story submission, and AI historical narrative generation. The server communicates with the Cloud Firestore Database for storing and retrieving system records and connects with the AI/RAG Service and Gemini API to generate historical narratives. The AI/RAG service also communicates with the Vector Database or embedding storage to retrieve relevant historical content before producing AI-generated narratives.",
+  "replace": "Network design refers to the planned structure of data communication between the system’s major components. It shows how the HeritageBot mobile application connects through the internet to the cloud services that support its operation. As shown in Figure 73, tourists, community contributors, and administrators all use the same HeritageBot Android application, and each user sees only the features allowed by the account role. The application connects through the internet service directly to Firebase Authentication for sign-in and email verification; Cloud Firestore for storing and retrieving system records, including the vector embeddings of verified historical content; the Google Gemini API for generating embeddings, historical narratives, and translations; Cloudinary for storing photos and videos; and the map and heritage reference services, namely OpenStreetMap, Valhalla, Overpass, Nominatim, and Wikipedia, for maps, routes, place discovery, and open references. HeritageBot does not use a separate application server. The retrieval of relevant historical content for Retrieval-Augmented Generation is performed within the application before the narrative request is sent to the Gemini API."
+ },
+ {
+  "find": "The network model of HeritageBot follows a cloud-based client-server architecture. In this model, the admin panel, tourist mobile application, and community contributor mobile application serve as the client layer. These clients access the system through the internet access layer before communicating with the cloud server layer. The cloud application server acts as the main processing component that receives requests, validates user access, manages system operations, and communicates with the cloud services layer. The cloud services layer includes the Cloud Firestore Database, AI/RAG Service with Gemini API, and Vector Database or embedding storage. This model shows that the application server is not directly accessed by users without internet connection. Instead, all client requests pass through the internet service, then proceed to the cloud application server, which connects to the needed cloud services.",
+  "replace": "The network model of HeritageBot follows a cloud-based client-server architecture with three layers. The client layer consists of the HeritageBot Android application used by tourists, community contributors, and administrators. The internet access layer provides the Wi-Fi or mobile data connection through which every request passes. The cloud services layer consists of the managed services that act as the server side of the system: Firebase Authentication, Cloud Firestore, the Google Gemini API, Cloudinary, and the map and heritage reference services. Because these services are hosted and maintained by their providers, the system does not need its own application server. The application communicates with each service over secure HTTPS connections, as shown in Figure 74."
+ },
+ {
+  "find": "Network topology refers to the physical or logical arrangement of devices and connections in a network. It describes how the components of HeritageBot are connected and how data flows between users, internet access, cloud services, and system storage. HeritageBot follows a cloud-based star topology because the cloud application server serves as the central processing hub of the system. The admin panel, tourist mobile application, and community contributor mobile application first connect through the internet service before reaching the cloud application server. After receiving the requests, the cloud application server communicates with the Cloud Firestore Database, AI/RAG Service with Gemini API, and Vector Database or embedding storage. This topology is suitable for HeritageBot because it supports centralized processing, organized communication, secure data access, and easier management of system features such as authentication, content management, community submissions, and AI-generated historical narratives.",
+  "replace": "Network topology refers to the physical or logical arrangement of devices and connections in a network. It describes how the components of HeritageBot are connected and how data flows between users, internet access, and cloud services. HeritageBot follows a logical star topology in which the internet service serves as the central connection point, as shown in Figure 75. Each mobile device running HeritageBot connects to the internet service, and every cloud service, namely Firebase Authentication, Cloud Firestore, the Gemini API, Cloudinary, and the map and heritage reference services, is reached through that same central connection. This topology is suitable for HeritageBot because a device that loses its connection does not affect the other users, new devices can be added without changing the network, and all data are kept in centrally managed cloud services that support authentication, content management, community submissions, and AI-generated historical narratives."
+ },
+ {
+  "find": "Retrieval-Augmented Generation, vector embeddings, and a vector database",
+  "replace": "Retrieval-Augmented Generation, and vector embeddings stored in Cloud Firestore"
+ },
+ {
+  "find": "Retrieval-Augmented Generation (RAG), Vector Embeddings",
+  "replace": "Retrieval-Augmented Generation (RAG), vector embeddings stored in Cloud Firestore, AI translation and fact checking"
+ },
+ {
+  "find": "Android smartphone running Android 8.0 or later",
+  "replace": "Android smartphone running Android 7.0 (Nougat) or later"
+ },
+ {
+  "find": "Real Android smartphone with GPS, internet connection, camera, and media support",
+  "replace": "Real Android smartphone with GPS, internet connection, camera, and media support (tested on an Infinix X6531B running Android 14)"
+ },
+ {
+  "find": "log in securely to the admin panel.",
+  "replace": "log in securely to the administrator module of the application."
+ },
+ {
+  "find": "using verified historical data from the system’s vector database.",
+  "replace": "using verified historical data and vector embeddings stored in Cloud Firestore."
+ },
+ {
+  "find": "Firebase services, vector database, and AI services.",
+  "replace": "Firebase services, Cloudinary, and AI services."
+ },
+ {
+  "find": "Android 8.0 Oreo or later.",
+  "replace": "Android 7.0 Nougat or later."
+ },
+ {
+  "find": "AI services, vector database retrieval, and updated",
+  "replace": "AI services, vector-based retrieval, and updated"
+ },
+ {
+  "find": "guide users from their current location to a selected heritage site.",
+  "replace": "guide users from their current location to a selected heritage site through in-app navigation with walking, motorcycle, and car routes."
+ },
+ {
+  "find": "manually search and select a heritage site.",
+  "replace": "manually search and select a heritage site and discover nearby heritage places by location."
+ },
+ {
+  "find": "view feedback related to their submitted stories.",
+  "replace": "view feedback and notifications about the review results of their submitted stories."
+ },
+ {
+  "find": "administrators to review community story submissions.",
+  "replace": "administrators to review community story submissions with the help of an AI check against verified historical references."
+ },
+ {
+  "find": "administrators to update general system settings.",
+  "replace": "administrators to update general system settings and create a backup of the database."
+ }
+]

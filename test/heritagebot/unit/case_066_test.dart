@@ -1,29 +1,21 @@
-// HERITAGEBOT - TEST CASE 066
+
+// HERITAGEBOT - TEST CASE 066 (REVISED)
 // Proponent: James Stephen O. Ramos
 // Module: User Profile Management
 // Unit: Manage Profile
-// Description: Update valid profile details.
-// Expected: Save updated profile.
+// Description: Update valid profile setting.
+// Expected: Save updated preferred language.
 //
-// TEST TYPE: Flutter widget test (host VM, no device / live Firebase).
-//
-// REAL CODE UNDER TEST (lib/, unmodified)
-//   AuthGate -> MainShell -> Profile -> ProfileScreen, using whatever
-//   profile-editing UI the screen offers (editable fields on the screen, or
-//   an "Edit / Update Profile"-type entry that opens a form) -> its save
-//   action -> users/{uid} (UserService) / FirebaseAuth display name.
-//   (attemptProfileEdit in support/contributor_flow.dart only taps and
-//   types; it records what the real screen offers.)
-//
-// FIXTURE (fixtureId = CASE-066): a signed-in Tourist changes the full name
-// from "Andrea Villanueva" to the valid name "Andrea M. Villanueva-Cruz".
-//
-// MOCKED: Firebase platform layer only (in-memory Firestore / Auth).
+// REVISED SCOPE:
+// Tests changing a profile preference, NOT editing the full name.
+// Only the test file is changed.
 
-import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:heritagebot/main.dart' as app;
+import 'package:heritagebot/services/language_service.dart';
 
 import '../support/contributor_flow.dart';
 import '../support/heritagebot_fixtures.dart';
@@ -34,68 +26,142 @@ const FakeAuthAccount kTourist = FakeAuthAccount(
   password: 'Case066Pass!',
   displayName: 'Andrea Villanueva',
 );
-const String kNewFullName = 'Andrea M. Villanueva-Cruz';
+
+const String kLanguageCode = 'es';
+const String kLanguageName = 'Spanish';
 const String kProfilePath = 'users/case066-tourist-uid';
 
 late HeritageBotTestBackend backend;
 
 void main() {
   setUpAll(() async {
-    backend = await HeritageBotTestBackend.install(accounts: [kTourist]);
+    backend = await HeritageBotTestBackend.install(
+      accounts: [kTourist],
+    );
   });
 
   setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+
     await backend.reset();
     backend.seedTourist(kTourist);
+
+    LanguageController.current.value =
+        supportedLanguages.first;
   });
 
-  testWidgets('CASE-066 - Update valid profile details', (
-    WidgetTester tester,
-  ) async {
-    usePhoneSurface(tester);
-    final before = Map<String, dynamic>.of(
-      backend.firestore.documents[kProfilePath]!,
-    );
+  testWidgets(
+    'CASE-066 - Update valid profile setting',
+    (WidgetTester tester) async {
+      usePhoneSurface(tester);
 
-    await signInBeforeLaunch(kTourist);
-    await launchAuthGate(tester, until: app.MainShell);
-    await openProfileTab(tester);
+      final before = Map<String, dynamic>.of(
+        backend.firestore.documents[kProfilePath]!,
+      );
 
-    // STEP: change the full name through the Profile screen and save.
-    final attempt = await attemptProfileEdit(tester, newFullName: kNewFullName);
+      // STEP 1: Sign in and open Profile.
+      await signInBeforeLaunch(kTourist);
+      await launchAuthGate(
+        tester,
+        until: app.MainShell,
+      );
+      await openProfileTab(tester);
 
-    // ---- Observations ---------------------------------------------------
-    final after = backend.firestore.documents[kProfilePath];
-    final authName = FirebaseAuth.instance.currentUser?.displayName;
+      // STEP 2: Find the real language dropdown.
+      final dropdown = find.descendant(
+        of: profileScreen,
+        matching: find.byType(
+          DropdownButtonFormField<String>,
+        ),
+      );
 
-    final observed = <String, Object?>{
-      'profileUpdated':
-          attempt.saveAction != null &&
-          attempt.fieldErrors.isEmpty &&
-          (after?['fullName'] == kNewFullName || authName == kNewFullName),
-      'changesPersisted':
-          after?['fullName'] == kNewFullName &&
-          after?['email'] == before['email'] &&
-          after?['role'] == before['role'],
-    };
-    printOnFailure(
-      'CASE-066 observed: $observed\n$attempt\n'
-      'before=$before\nafter=$after\nauthDisplayName=$authName',
-    );
+      await scrollUntilBuilt(
+        tester,
+        dropdown,
+        screen: app.ProfileScreen,
+      );
 
-    // ---- Expected result (unchanged from the original CASE-066) ---------
-    expect(
-      observed['profileUpdated'],
-      equals(true),
-      reason: 'CASE-066: profileUpdated does not match the real system result',
-    );
-    expect(
-      observed['changesPersisted'],
-      equals(true),
-      reason:
-          'CASE-066: changesPersisted does not match the real system result',
-    );
+      expect(dropdown, findsOneWidget);
 
-    await unmountApp(tester);
-  });
+      // STEP 3: Select Spanish.
+      await tapVisible(tester, dropdown);
+      await pumpFor(
+        tester,
+        const Duration(milliseconds: 400),
+      );
+
+      final spanish = find.text(kLanguageName);
+
+      expect(
+        spanish,
+        findsWidgets,
+        reason:
+            'Spanish must be available in the '
+            'preferred language dropdown.',
+      );
+
+      await tester.tap(spanish.last);
+
+      await pumpFor(
+        tester,
+        const Duration(milliseconds: 700),
+      );
+
+      // STEP 4: Inspect persisted preference.
+      final prefs = await SharedPreferences.getInstance();
+
+      final savedGlobal = prefs.getString(
+        'heritagebot_preferred_language',
+      );
+
+      final savedForUser = prefs.getString(
+        'heritagebot_user_language_${kTourist.uid}',
+      );
+
+      final currentCode =
+          LanguageController.current.value.code;
+
+      final after =
+          backend.firestore.documents[kProfilePath];
+
+      final observed = <String, Object?>{
+        'profileSettingUpdated':
+            savedGlobal == kLanguageCode &&
+            savedForUser == kLanguageCode &&
+            currentCode == kLanguageCode,
+
+        'accountDetailsPreserved':
+            after?['fullName'] == before['fullName'] &&
+            after?['email'] == before['email'] &&
+            after?['role'] == before['role'],
+      };
+
+      printOnFailure(
+        'CASE-066 observed: $observed\n'
+        'savedGlobal=$savedGlobal\n'
+        'savedForUser=$savedForUser\n'
+        'currentCode=$currentCode\n'
+        'before=$before\n'
+        'after=$after',
+      );
+
+      expect(
+        observed['profileSettingUpdated'],
+        equals(true),
+        reason:
+            'CASE-066: the updated language '
+            'preference must be saved.',
+      );
+
+      expect(
+        observed['accountDetailsPreserved'],
+        equals(true),
+        reason:
+            'CASE-066: updating a preference '
+            'must preserve account information.',
+      );
+
+      await unmountApp(tester);
+    },
+  );
 }

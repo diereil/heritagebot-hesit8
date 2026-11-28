@@ -1,28 +1,29 @@
+
 // HERITAGEBOT - TEST CASE 022
+//
 // Proponent: Reil Esdrelon
 // Module: Tourist Heritage Access
 // Unit: Search Heritage Site
-// Description: Search existing site name ('Magellan').
+// Description: Search existing site name ('Fort San Pedro').
 // Expected: Show matching heritage site.
 //
-// TEST TYPE: Flutter widget test (host VM, no device / live Firebase).
+// TEST TYPE:
+// Flutter widget test (host VM, no device / live Firebase).
 //
-// REAL CODE UNDER TEST (lib/, unmodified)
-//   HeritageSiteService.initializeRuntimeSites (the same start-up call made
-//   in main()) loads the administrator-managed heritage_sites collection ->
-//   Home -> "Explore Heritage by Location" -> HeritageSiteSearchScreen
-//   instant registered-site matching (_registeredSiteScore) -> tap result ->
-//   HeritageSiteDetailScreen.
+// REAL CODE UNDER TEST (lib/, unmodified):
+// HeritageSiteService.initializeRuntimeSites()
+// -> HomeScreen
+// -> Explore Heritage by Location
+// -> HeritageSiteSearchScreen
+// -> HeritageSiteDetailScreen
 //
-// FIXTURE NOTE (important for the manuscript)
-// The four sites bundled in lib/models/heritage_place.dart do NOT include a
-// "Magellan" site. Such a site exists in HeritageBot only if an
-// administrator registers it in Firestore. The test therefore seeds the
-// in-memory Firestore 'heritage_sites' collection with the four bundled
-// sites plus one administrator-registered "Magellan's Cross" record, and
-// lets the real HeritageSiteService load them.
+// FIX:
+// Tap the correct search-result ListTile instead of
+// find.text('Fort San Pedro'), which also matches
+// the search input's EditableText widget.
 //
 // MOCKED: Firebase platform layer only.
+// No production lib/ changes.
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +34,10 @@ import 'package:heritagebot/services/heritage_site_service.dart';
 
 import '../support/heritagebot_test_harness.dart';
 
+// --------------------------------------------------
+// TEST TOURIST ACCOUNT
+// --------------------------------------------------
+
 const FakeAuthAccount kTourist = FakeAuthAccount(
   uid: 'case022-tourist-uid',
   email: 'case022.tourist@heritagebot.test',
@@ -40,91 +45,319 @@ const FakeAuthAccount kTourist = FakeAuthAccount(
   displayName: 'Case 022 Tourist',
 );
 
-const String kQuery = 'Magellan';
+// --------------------------------------------------
+// SEARCH DETAILS
+// --------------------------------------------------
 
-const HeritagePlace kMagellansCross = HeritagePlace(
-  id: 'magellans_cross',
-  name: "Magellan's Cross",
-  location: 'Magallanes Street, Cebu City',
-  lat: 10.29353,
-  lng: 123.90187,
-  videoTitle: "Magellan's Cross Video",
-  wikipediaTitle: "Magellan's Cross",
-  detectionRadiusMeters: 20000,
-  historicalFacts:
-      "Magellan's Cross is a Christian cross planted by the expedition of "
-      'Ferdinand Magellan upon arriving in Cebu in 1521. It is housed in a '
-      'chapel beside the Basilica Minore del Santo Niño.',
-);
+const String kQuery = 'Fort San Pedro';
+const String kExpectedSiteId = 'fort_san_pedro';
+
+// --------------------------------------------------
+// TEST BACKEND
+// --------------------------------------------------
 
 late HeritageBotTestBackend backend;
 
+// --------------------------------------------------
+// MAIN TEST
+// --------------------------------------------------
+
 void main() {
   setUpAll(() async {
-    backend = await HeritageBotTestBackend.install(accounts: [kTourist]);
+    backend = await HeritageBotTestBackend.install(
+      accounts: [kTourist],
+    );
   });
 
   setUp(() async {
     await backend.reset();
+
+    // Seed tourist profile.
     backend.seedTourist(kTourist);
-    for (final site in [...defaultHeritagePlaces, kMagellansCross]) {
-      backend.firestore.seedDocument('heritage_sites/${site.id}', site.toMap());
+
+    // Register bundled heritage sites in fake Firestore.
+    for (final site in defaultHeritagePlaces) {
+      backend.firestore.seedDocument(
+        'heritage_sites/${site.id}',
+        site.toMap(),
+      );
     }
   });
 
-  testWidgets('CASE-022 - Search existing site "Magellan": matching heritage '
-      'site is shown', (WidgetTester tester) async {
-    usePhoneSurface(tester);
+  testWidgets(
+    'CASE-022 - Search existing site "Fort San Pedro": '
+    'matching heritage site is shown',
+    (WidgetTester tester) async {
+      usePhoneSurface(tester);
 
-    // STEP 1: App start-up loads the registered sites (as main() does).
-    await HeritageSiteService().initializeRuntimeSites();
-    expect(heritagePlaces.map((s) => s.id), contains(kMagellansCross.id));
+      // --------------------------------------------
+      // STEP 1: INITIALIZE HERITAGE SITES
+      // --------------------------------------------
 
-    // STEP 2: Signed-in tourist opens Explore Heritage from the home page.
-    await signInBeforeLaunch(kTourist);
-    await launchAuthGate(tester, until: app.HomeScreen);
-    await tapVisible(tester, find.text('Explore Heritage by Location'));
-    await pumpUntilFound(tester, find.byType(app.HeritageSiteSearchScreen));
+      await HeritageSiteService().initializeRuntimeSites();
 
-    // STEP 3: Type the site name into the real search field.
-    await tester.enterText(
-        fieldsOf(app.HeritageSiteSearchScreen).first, kQuery);
-    await tester.pump();
+      expect(
+        heritagePlaces.map((site) => site.id),
+        contains(kExpectedSiteId),
+        reason:
+            'CASE-022: Fort San Pedro must be '
+            'registered in the heritage directory.',
+      );
 
-    // ---- Observations ---------------------------------------------------
-    final resultsCard = find.ancestor(
-      of: find.text('Matching Heritage Sites'),
-      matching: find.byType(Card),
-    );
-    final resultTitles = resultsCard.evaluate().isEmpty
-        ? <String>[]
-        : tester
-            .widgetList<ListTile>(
-                find.descendant(of: resultsCard, matching: find.byType(ListTile)))
-            .map((tile) => (tile.title as Text).data ?? '')
-            .toList();
+      final expectedSite = heritagePlaces.singleWhere(
+        (site) => site.id == kExpectedSiteId,
+      );
 
-    final searchHasMatch = resultTitles.isNotEmpty;
-    final correctSiteReturned = resultTitles.isNotEmpty &&
-        resultTitles.first == kMagellansCross.name &&
-        resultTitles.every((title) => title.toLowerCase().contains('magellan'));
+      // --------------------------------------------
+      // STEP 2: AUTHENTICATE TOURIST
+      // --------------------------------------------
 
-    printOnFailure('Search results for "$kQuery": $resultTitles');
+      await signInBeforeLaunch(kTourist);
 
-    // ---- Expected result -------------------------------------------------
-    expect(searchHasMatch, isTrue,
-        reason: 'CASE-022: the search must list a matching site.');
-    expect(correctSiteReturned, isTrue,
-        reason: "CASE-022: Magellan's Cross must be the result, without "
-            'unrelated sites.');
+      await launchAuthGate(
+        tester,
+        until: app.HomeScreen,
+      );
 
-    // Supporting evidence: tapping the result opens that site's details.
-    await tapVisible(tester, find.text(kMagellansCross.name));
-    await pumpUntilFound(tester, find.byType(app.HeritageSiteDetailScreen));
-    final detail = tester.widget<app.HeritageSiteDetailScreen>(
-        find.byType(app.HeritageSiteDetailScreen));
-    expect(detail.site.id, kMagellansCross.id);
+      expect(
+        find.byType(app.HomeScreen),
+        findsOneWidget,
+      );
 
-    await unmountApp(tester);
-  });
+      // --------------------------------------------
+      // STEP 3: OPEN HERITAGE SEARCH
+      // --------------------------------------------
+
+      await tapVisible(
+        tester,
+        find.text('Explore Heritage by Location'),
+      );
+
+      await pumpUntilFound(
+        tester,
+        find.byType(app.HeritageSiteSearchScreen),
+      );
+
+      expect(
+        find.byType(app.HeritageSiteSearchScreen),
+        findsOneWidget,
+      );
+
+      // --------------------------------------------
+      // STEP 4: ENTER FORT SAN PEDRO QUERY
+      // --------------------------------------------
+
+      final searchField =
+          fieldsOf(app.HeritageSiteSearchScreen).first;
+
+      await tester.enterText(
+        searchField,
+        kQuery,
+      );
+
+      await tester.pump();
+
+      // Dismiss the keyboard before selecting result.
+      FocusManager.instance.primaryFocus?.unfocus();
+
+      await tester.pump();
+
+      // --------------------------------------------
+      // STEP 5: FIND MATCHING RESULTS SECTION
+      // --------------------------------------------
+
+      final resultsCard = find.ancestor(
+        of: find.text('Matching Heritage Sites'),
+        matching: find.byType(Card),
+      );
+
+      expect(
+        resultsCard,
+        findsOneWidget,
+        reason:
+            'CASE-022: Matching Heritage Sites '
+            'section must exist.',
+      );
+
+      // --------------------------------------------
+      // STEP 6: RETRIEVE ACTUAL SEARCH RESULTS
+      // --------------------------------------------
+
+      final resultTiles = find.descendant(
+        of: resultsCard,
+        matching: find.byType(ListTile),
+      );
+
+      final resultTitles = tester
+          .widgetList<ListTile>(resultTiles)
+          .map(
+            (tile) => labelOf(tile.title) ?? '',
+          )
+          .toList();
+
+      final searchHasMatch = resultTitles.isNotEmpty;
+
+      final correctSiteReturned =
+          resultTitles.isNotEmpty &&
+          resultTitles.first == expectedSite.name &&
+          resultTitles.every(
+            (title) => title
+                .toLowerCase()
+                .contains(kQuery.toLowerCase()),
+          );
+
+      // --------------------------------------------
+      // STEP 7: VERIFY SEARCH RESULTS
+      // --------------------------------------------
+
+      final observed = <String, bool>{
+        'searchHasMatch': searchHasMatch,
+        'correctSiteReturned': correctSiteReturned,
+      };
+
+      print(
+        'CASE-022 observed=$observed',
+      );
+
+      print(
+        'Search Query=$kQuery',
+      );
+
+      print(
+        'Search Results=$resultTitles',
+      );
+
+      print(
+        'Expected Site=${expectedSite.name}',
+      );
+
+      expect(
+        observed['searchHasMatch'],
+        equals(true),
+        reason:
+            'CASE-022: The search must show '
+            'at least one matching heritage site.',
+      );
+
+      expect(
+        observed['correctSiteReturned'],
+        equals(true),
+        reason:
+            'CASE-022: Fort San Pedro must be '
+            'returned without unrelated sites.',
+      );
+
+      // --------------------------------------------
+      // STEP 8: FIND THE EXACT FORT SAN PEDRO TILE
+      //
+      // FIX:
+      // Do not use find.text(expectedSite.name).
+      // It matches both the search field's
+      // EditableText and the actual result.
+      // --------------------------------------------
+
+      final fortSanPedroResult = find.descendant(
+        of: resultsCard,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is ListTile &&
+              labelOf(widget.title) == expectedSite.name,
+        ),
+      );
+
+      expect(
+        fortSanPedroResult,
+        findsOneWidget,
+        reason:
+            'CASE-022: Exactly one Fort San Pedro '
+            'result must be available.',
+      );
+
+      // --------------------------------------------
+      // STEP 9: OPEN THE MATCHING SITE DETAILS
+      // --------------------------------------------
+
+      await tapVisible(
+        tester,
+        fortSanPedroResult,
+      );
+
+      await pumpUntilFound(
+        tester,
+        find.byType(app.HeritageSiteDetailScreen),
+      );
+
+      // --------------------------------------------
+      // STEP 10: VERIFY DETAILS SCREEN
+      // --------------------------------------------
+
+      final detailFinder = find.byType(
+        app.HeritageSiteDetailScreen,
+      );
+
+      expect(
+        detailFinder,
+        findsOneWidget,
+        reason:
+            'CASE-022: Tapping Fort San Pedro '
+            'must open its heritage details.',
+      );
+
+      final detail =
+          tester.widget<app.HeritageSiteDetailScreen>(
+        detailFinder,
+      );
+
+      // --------------------------------------------
+      // STEP 11: VERIFY THE CORRECT HERITAGE SITE
+      // --------------------------------------------
+
+      expect(
+        detail.site.id,
+        equals(kExpectedSiteId),
+        reason:
+            'CASE-022: Opened site ID must '
+            'belong to Fort San Pedro.',
+      );
+
+      expect(
+        detail.site.name,
+        equals(expectedSite.name),
+        reason:
+            'CASE-022: Opened site name '
+            'must match Fort San Pedro.',
+      );
+
+      expect(
+        detail.site.location,
+        equals(expectedSite.location),
+        reason:
+            'CASE-022: Opened location '
+            'must match the registered site.',
+      );
+
+      expect(
+        detail.site.historicalFacts,
+        equals(expectedSite.historicalFacts),
+        reason:
+            'CASE-022: Historical facts '
+            'must match the registered record.',
+      );
+
+      // --------------------------------------------
+      // STEP 12: FINAL VERIFICATION
+      // --------------------------------------------
+
+      print(
+        'CASE-022: Fort San Pedro search '
+        'and details verification completed.',
+      );
+
+      // --------------------------------------------
+      // STEP 13: CLEANUP
+      // --------------------------------------------
+
+      await unmountApp(tester);
+    },
+  );
 }

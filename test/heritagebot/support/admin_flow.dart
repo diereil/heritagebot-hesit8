@@ -451,11 +451,11 @@ Future<List<ListedUser>> listedUsers(WidgetTester tester) async {
     for (final tile in tester.widgetList<ListTile>(
       find.descendant(of: adminUsersScreen, matching: find.byType(ListTile)),
     )) {
-      final title = tile.title is Text ? (tile.title as Text).data ?? '' : '';
+      final title = labelOf(tile.title) ?? '';
       final subtitleWidget = tile.subtitle is Padding
           ? (tile.subtitle as Padding).child
           : tile.subtitle;
-      final subtitle = subtitleWidget is Text ? subtitleWidget.data ?? '' : '';
+      final subtitle = labelOf(subtitleWidget) ?? '';
       final parts = subtitle.split('\n');
       if (parts.length != 2) continue;
       final roleStatus = parts[1].split(' • ');
@@ -512,7 +512,7 @@ Future<void> openUserCard(WidgetTester tester, String email) async {
       final sub = w.subtitle is Padding
           ? (w.subtitle as Padding).child
           : w.subtitle;
-      return sub is Text && (sub.data ?? '').startsWith('$email\n');
+      return (labelOf(sub) ?? '').startsWith('$email\n');
     }),
   );
   await scrollUntilBuilt(tester, tile, screen: app.AdminUsersScreen);

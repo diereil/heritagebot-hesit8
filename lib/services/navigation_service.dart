@@ -5,6 +5,18 @@ import 'package:latlong2/latlong.dart';
 
 import '../models/navigation_route.dart';
 
+/// Valhalla route profiles backed by actual road and pedestrian data.
+/// Motorcycle is a separate Valhalla costing model, not a car-route alias.
+enum HeritageTravelMode {
+  walking('Walking', 'pedestrian'),
+  motorcycle('Motorcycle', 'motorcycle'),
+  driving('Car', 'auto');
+
+  final String label;
+  final String costing;
+  const HeritageTravelMode(this.label, this.costing);
+}
+
 class NavigationService {
   static const String _routeEndpoint =
       'https://valhalla1.openstreetmap.de/route';
@@ -14,32 +26,38 @@ class NavigationService {
   Future<HeritageNavigationRoute> buildPedestrianRoute({
     required LatLng start,
     required LatLng destination,
+  }) => buildRoute(
+    start: start,
+    destination: destination,
+    travelMode: HeritageTravelMode.walking,
+  );
+
+  Future<HeritageNavigationRoute> buildRoute({
+    required LatLng start,
+    required LatLng destination,
+    required HeritageTravelMode travelMode,
+    String languageCode = 'en',
   }) async {
     final payload = <String, dynamic>{
       'locations': [
-        {
-          'lat': start.latitude,
-          'lon': start.longitude,
-          'type': 'break',
-          'search_filter': {'exclude_ferry': true},
-        },
+        {'lat': start.latitude, 'lon': start.longitude, 'type': 'break'},
         {
           'lat': destination.latitude,
           'lon': destination.longitude,
           'type': 'break',
-          'search_filter': {'exclude_ferry': true},
         },
       ],
-      'costing': 'pedestrian',
+      'costing': travelMode.costing,
       'costing_options': {
-        'pedestrian': {
-          'use_ferry': 0.0,
-          'ferry_cost': 43200,
-          'use_tracks': 0.2,
-        },
+        // Ferries and vehicle restrictions must not be portrayed as normal
+        // road routes. If no ground route exists, display an error instead.
+        travelMode.costing: <String, dynamic>{'use_ferry': 0.0},
       },
       'units': 'kilometers',
-      'directions_options': {'units': 'kilometers', 'language': 'en-US'},
+      'directions_options': {
+        'units': 'kilometers',
+        'language': valhallaRouteLanguage(languageCode),
+      },
     };
 
     final response = await http
@@ -98,18 +116,19 @@ class NavigationService {
       if (maneuvers is List) {
         for (final maneuverValue in maneuvers) {
           if (maneuverValue is! Map) continue;
+          final instructionText =
+              maneuverValue['instruction']?.toString().toLowerCase() ?? '';
+          if (instructionText.contains('ferry') ||
+              instructionText.contains('ferries') ||
+              maneuverValue['travel_type']?.toString().toLowerCase() ==
+                  'ferry') {
+            throw StateError(
+              'This route uses a ferry or water crossing. Select a land route instead.',
+            );
+          }
 
           final instruction = maneuverValue['instruction']?.toString().trim();
           if (instruction == null || instruction.isEmpty) continue;
-
-          final lowerInstruction = instruction.toLowerCase();
-          if (lowerInstruction.contains('ferry') ||
-              lowerInstruction.contains('boat') ||
-              lowerInstruction.contains('water taxi')) {
-            throw Exception(
-              'HeritageBot rejected a water/ferry route. No safe walking-only route was found for this destination.',
-            );
-          }
 
           steps.add(
             NavigationStep(
@@ -127,6 +146,12 @@ class NavigationService {
     if (points.length < 2) {
       throw Exception('The returned route did not contain a usable path.');
     }
+
+    validateGroundRouteGeometry(
+      points: points,
+      start: start,
+      destination: destination,
+    );
 
     final summary = trip['summary'];
     final distanceKm = summary is Map
@@ -217,5 +242,57 @@ class NavigationService {
     }
 
     return points;
+  }
+}
+
+/// Valhalla provides native spoken directions for these selected languages.
+/// Languages unavailable from the routing API use its supported English,
+/// rather than inventing potentially unsafe turn instructions.
+String valhallaRouteLanguage(String appCode) {
+  const tags = <String, String>{
+    'en': 'en-US',
+    'fil': 'en-US',
+    'ja': 'ja-JP',
+    'ko': 'ko-KR',
+    'zh': 'zh-CN',
+    'nl': 'nl-NL',
+    'es': 'es-ES',
+  };
+  return tags[appCode] ?? 'en-US';
+}
+
+/// Reject bad, extremely sparse or incorrectly snapped routing geometry.
+/// This does not replace real land/water GIS data: it is a conservative
+/// fail-closed check so obviously implausible lines are not drawn across sea.
+void validateGroundRouteGeometry({
+  required List<LatLng> points,
+  required LatLng start,
+  required LatLng destination,
+}) {
+  if (points.length < 2) {
+    throw StateError('No usable ground route was found.');
+  }
+  final meterDistance = Distance();
+  final startSnap = meterDistance.as(LengthUnit.Meter, start, points.first);
+  final destSnap = meterDistance.as(LengthUnit.Meter, destination, points.last);
+  // Campus/site centroid may be slightly off the road, hence generous bound.
+  if (startSnap > 600 || destSnap > 600) {
+    throw StateError(
+      'No road near the selected GPS location or destination. Check the site pin and GPS accuracy.',
+    );
+  }
+  // Encoded road geometry should contain multiple vertices. A long straight
+  // connection usually indicates a bad snap/unsupported sea shortcut.
+  for (var index = 1; index < points.length; index++) {
+    final legMeters = meterDistance.as(
+      LengthUnit.Meter,
+      points[index - 1],
+      points[index],
+    );
+    if (legMeters > 1500) {
+      throw StateError(
+        'Route geometry appears to cross an unmapped area. Navigation was stopped for safety.',
+      );
+    }
   }
 }

@@ -1,35 +1,56 @@
+
 // HERITAGEBOT - TEST CASE 045
+//
 // Proponent: Reil Esdrelon
 // Module: Community Stories
 // Unit: View Approved Local Stories
-// Description: Filter by heritage site.
-// Expected: Show approved stories for selected site.
 //
-// TEST TYPE: Flutter widget test (host VM, no device / live Firebase).
+// Description:
+// Search stories by heritage site name.
 //
-// REAL CODE UNDER TEST (lib/, unmodified)
-//   CommunityStoriesScreen: getApprovedSubmissions + the "Search Stories"
-//   field (_filtered), which matches the heritage place name (as well as
-//   title, contributor and story text). CommunityStoriesScreen has no
-//   separate site dropdown; the search field is how a tourist narrows the
-//   list to one heritage site.
+// Expected:
+// Show approved community stories matching
+// the searched heritage site name.
 //
-// FIXTURE (siteFixture = magellans_cross)
-//   * 2 approved stories for Magellan's Cross (CASE-022 site record),
-//   * 1 approved story for Fort San Pedro,
-//   * 1 PENDING story for Magellan's Cross.
-// The tourist types the site name "Magellan's Cross" into the field.
+// TEST TYPE:
+// Flutter widget test (host VM, no device / live Firebase).
 //
-// MOCKED: Firebase platform layer only (in-memory Firestore).
+// REAL CODE UNDER TEST (lib/, unmodified):
+// MainShell -> CommunityStoriesScreen
+// -> Search Stories field
+// -> CommunitySubmissionService.getApprovedSubmissions()
+//
+// IMPORTANT:
+// The Community Stories page has a search bar,
+// not a separate heritage-site filter.
+//
+// Search query: Magellan's Cross
+//
+// EXPECTED VISIBLE STORIES:
+// 1. Candle Vendors by the Cross
+// 2. My First Sinulog Morning
+//
+// EXPECTED HIDDEN STORIES:
+// 1. Fiesta Memories at Fort San Pedro
+// 2. Unreviewed Chapel Memory (pending)
+//
+// MOCKED:
+// Firebase platform layer only (in-memory Firestore).
+//
+// No production lib/ changes.
 
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:heritagebot/main.dart' as app;
 import 'package:heritagebot/models/community_submission.dart';
-import 'package:heritagebot/services/heritage_site_service.dart';
 import 'package:heritagebot/models/heritage_place.dart';
+import 'package:heritagebot/services/heritage_site_service.dart';
 
 import '../support/heritagebot_fixtures.dart';
+
+// --------------------------------------------------
+// TEST TOURIST ACCOUNT
+// --------------------------------------------------
 
 const FakeAuthAccount kTourist = FakeAuthAccount(
   uid: 'case045-tourist-uid',
@@ -38,88 +59,306 @@ const FakeAuthAccount kTourist = FakeAuthAccount(
   displayName: 'Case 045 Tourist',
 );
 
+// --------------------------------------------------
+// SEARCH CONFIGURATION
+// --------------------------------------------------
+
+const String kSearchQuery = "Magellan's Cross";
+
+// --------------------------------------------------
+// TEST BACKEND
+// --------------------------------------------------
+
 late HeritageBotTestBackend backend;
 late List<CommunitySubmission> stories;
 
+// --------------------------------------------------
+// MAIN TEST
+// --------------------------------------------------
+
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   setUpAll(() async {
-    backend = await HeritageBotTestBackend.install(accounts: [kTourist]);
+    backend = await HeritageBotTestBackend.install(
+      accounts: [kTourist],
+    );
   });
 
   setUp(() async {
     await backend.reset();
+
+    // Create tourist profile.
     backend.seedTourist(kTourist);
-    seedRegisteredSites(backend, [...defaultHeritagePlaces, kMagellansCross]);
+
+    // Register heritage sites.
+    seedRegisteredSites(
+      backend,
+      [
+        ...defaultHeritagePlaces,
+        kMagellansCross,
+      ],
+    );
+
+    // Prepare community stories.
     stories = [
       storyFixture(
-          id: 'story-m1',
-          title: 'Candle Vendors by the Cross',
-          status: CommunitySubmissionStatus.approved,
-          site: kMagellansCross),
+        id: 'story-m1',
+        title: 'Candle Vendors by the Cross',
+        status: CommunitySubmissionStatus.approved,
+        site: kMagellansCross,
+      ),
       storyFixture(
-          id: 'story-m2',
-          title: 'My First Sinulog Morning',
-          status: CommunitySubmissionStatus.approved,
-          site: kMagellansCross),
+        id: 'story-m2',
+        title: 'My First Sinulog Morning',
+        status: CommunitySubmissionStatus.approved,
+        site: kMagellansCross,
+      ),
       storyFixture(
-          id: 'story-f1',
-          title: 'Fiesta Memories at Fort San Pedro',
-          status: CommunitySubmissionStatus.approved,
-          site: bundledSite('fort_san_pedro')),
+        id: 'story-f1',
+        title: 'Fiesta Memories at Fort San Pedro',
+        status: CommunitySubmissionStatus.approved,
+        site: bundledSite('fort_san_pedro'),
+      ),
       storyFixture(
-          id: 'story-mp',
-          title: 'Unreviewed Chapel Memory',
-          status: CommunitySubmissionStatus.pending,
-          site: kMagellansCross),
+        id: 'story-mp',
+        title: 'Unreviewed Chapel Memory',
+        status: CommunitySubmissionStatus.pending,
+        site: kMagellansCross,
+      ),
     ];
+
+    // Seed stories into fake Firestore.
     for (final story in stories) {
       seedStory(backend, story);
     }
   });
 
-  testWidgets('CASE-045 - Filter by heritage site: approved stories for the '
-      'selected site are shown', (WidgetTester tester) async {
-    usePhoneSurface(tester);
+  testWidgets(
+    'CASE-045 - Search stories by heritage site name',
+    (WidgetTester tester) async {
+      usePhoneSurface(tester);
 
-    await HeritageSiteService().initializeRuntimeSites();
-    await signInBeforeLaunch(kTourist);
-    await launchAuthGate(tester, until: app.MainShell);
-    await openStoriesTab(tester);
-    final listedBefore = listedStoryTitles(tester);
+      // --------------------------------------------
+      // STEP 1: INITIALIZE HERITAGE SITES
+      // --------------------------------------------
 
-    // STEP: narrow the list to the heritage site.
-    await tester.enterText(
-        fieldsOf(app.CommunityStoriesScreen).first, kMagellansCross.name);
-    await tester.pump();
-    await pumpFor(tester, const Duration(milliseconds: 300));
+      await HeritageSiteService()
+          .initializeRuntimeSites();
 
-    // ---- Observations ---------------------------------------------------
-    final listedAfter = listedStoryTitles(tester);
-    final expectedTitles = stories
-        .where((s) =>
-            s.heritagePlaceId == kMagellansCross.id &&
-            s.status == CommunitySubmissionStatus.approved)
-        .map((s) => s.title)
-        .toSet();
-    final otherTitles =
-        stories.map((s) => s.title).toSet().difference(expectedTitles);
+      expect(
+        heritagePlaces.map((site) => site.id),
+        contains(kMagellansCross.id),
+        reason:
+            'CASE-045: Magellan\'s Cross must '
+            'exist in the heritage directory.',
+      );
 
-    final observed = <String, Object?>{
-      'siteFilterApplied': listedBefore.length > listedAfter.length &&
-          listedAfter.isNotEmpty,
-      'onlyMatchingApprovedStories':
+      // --------------------------------------------
+      // STEP 2: AUTHENTICATE TOURIST
+      // --------------------------------------------
+
+      await signInBeforeLaunch(kTourist);
+
+      // --------------------------------------------
+      // STEP 3: OPEN HERITAGEBOT
+      // --------------------------------------------
+
+      await launchAuthGate(
+        tester,
+        until: app.MainShell,
+      );
+
+      // --------------------------------------------
+      // STEP 4: OPEN COMMUNITY STORIES TAB
+      // --------------------------------------------
+
+      await openStoriesTab(tester);
+
+      expect(
+        find.byType(app.CommunityStoriesScreen),
+        findsOneWidget,
+        reason:
+            'CASE-045: Community Stories '
+            'screen must open.',
+      );
+
+      // --------------------------------------------
+      // STEP 5: READ STORIES BEFORE SEARCHING
+      // --------------------------------------------
+
+      final listedBefore = listedStoryTitles(tester);
+
+      final approvedTitles = stories
+          .where(
+            (story) =>
+                story.status ==
+                CommunitySubmissionStatus.approved,
+          )
+          .map((story) => story.title)
+          .toSet();
+
+      expect(
+        listedBefore.toSet(),
+        containsAll(approvedTitles),
+        reason:
+            'CASE-045: Approved stories must '
+            'be listed before searching.',
+      );
+
+      // --------------------------------------------
+      // STEP 6: FIND ACTUAL SEARCH STORIES FIELD
+      // --------------------------------------------
+
+      final searchField =
+          fieldsOf(app.CommunityStoriesScreen).first;
+
+      expect(
+        searchField,
+        findsOneWidget,
+        reason:
+            'CASE-045: Search Stories '
+            'field must be available.',
+      );
+
+      // --------------------------------------------
+      // STEP 7: SEARCH BY HERITAGE SITE NAME
+      // --------------------------------------------
+
+      await tester.enterText(
+        searchField,
+        kSearchQuery,
+      );
+
+      await tester.pump();
+
+      await pumpFor(
+        tester,
+        const Duration(milliseconds: 300),
+      );
+
+      // --------------------------------------------
+      // STEP 8: READ SEARCH RESULTS
+      // --------------------------------------------
+
+      final listedAfter = listedStoryTitles(tester);
+
+      // --------------------------------------------
+      // STEP 9: PREPARE EXPECTED SEARCH RESULTS
+      // --------------------------------------------
+
+      final expectedTitles = stories
+          .where(
+            (story) =>
+                story.heritagePlaceId ==
+                    kMagellansCross.id &&
+                story.status ==
+                    CommunitySubmissionStatus.approved,
+          )
+          .map((story) => story.title)
+          .toSet();
+
+      final otherTitles = stories
+          .map((story) => story.title)
+          .toSet()
+          .difference(expectedTitles);
+
+      // --------------------------------------------
+      // STEP 10: VERIFY SEARCH RESULTS
+      // --------------------------------------------
+
+      final searchApplied =
+          listedBefore.length > listedAfter.length &&
+          listedAfter.isNotEmpty;
+
+      final matchingApprovedStoriesShown =
           listedAfter.toSet().containsAll(expectedTitles) &&
-              !listedAfter.any(otherTitles.contains),
-    };
-    printOnFailure('CASE-045 observed: $observed\n'
-        'before=$listedBefore\nafter=$listedAfter\nexpected=$expectedTitles');
+          listedAfter.toSet().length ==
+              expectedTitles.length &&
+          !listedAfter.any(otherTitles.contains);
 
-    // ---- Expected result (unchanged from the original CASE-045) ---------
-    expect(observed['siteFilterApplied'], equals(true),
-        reason: 'CASE-045: siteFilterApplied does not match the real system result');
-    expect(observed['onlyMatchingApprovedStories'], equals(true),
-        reason: 'CASE-045: onlyMatchingApprovedStories does not match the real system result');
+      // --------------------------------------------
+      // STEP 11: VERIFY NONMATCHING STORIES HIDDEN
+      // --------------------------------------------
 
-    await unmountApp(tester);
-  });
+      final unrelatedStoryHidden =
+          !listedAfter.contains(
+            'Fiesta Memories at Fort San Pedro',
+          );
+
+      final pendingStoryHidden =
+          !listedAfter.contains(
+            'Unreviewed Chapel Memory',
+          );
+
+      // --------------------------------------------
+      // STEP 12: OBSERVED RESULTS
+      // --------------------------------------------
+
+      final observed = <String, bool>{
+        'searchApplied': searchApplied,
+        'matchingApprovedStoriesShown':
+            matchingApprovedStoriesShown,
+      };
+
+      // --------------------------------------------
+      // STEP 13: PRINT OBSERVATIONS
+      // --------------------------------------------
+
+      print(
+        '\n========== CASE-045 RESULT ==========\n'
+        'Search Query=$kSearchQuery\n'
+        'Stories Before Search=$listedBefore\n'
+        'Stories After Search=$listedAfter\n'
+        'Expected Stories=$expectedTitles\n'
+        'Unrelated Story Hidden=$unrelatedStoryHidden\n'
+        'Pending Story Hidden=$pendingStoryHidden\n'
+        'Observed=$observed\n'
+        '====================================\n',
+      );
+
+      // --------------------------------------------
+      // STEP 14: REQUIRED ASSERTIONS
+      // --------------------------------------------
+
+      expect(
+        observed['searchApplied'],
+        equals(true),
+        reason:
+            'CASE-045: Searching with a heritage '
+            'site name must narrow the story list.',
+      );
+
+      expect(
+        observed['matchingApprovedStoriesShown'],
+        equals(true),
+        reason:
+            'CASE-045: Search results must '
+            'include only matching approved stories.',
+      );
+
+      expect(
+        unrelatedStoryHidden,
+        isTrue,
+        reason:
+            'CASE-045: Stories from unrelated '
+            'heritage sites must not appear '
+            'for this search query.',
+      );
+
+      expect(
+        pendingStoryHidden,
+        isTrue,
+        reason:
+            'CASE-045: Pending stories must '
+            'remain hidden from tourists.',
+      );
+
+      // --------------------------------------------
+      // STEP 15: CLEANUP
+      // --------------------------------------------
+
+      await unmountApp(tester);
+    },
+  );
 }

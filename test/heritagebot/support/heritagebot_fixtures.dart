@@ -19,6 +19,7 @@ import 'package:heritagebot/main.dart' as app;
 import 'package:heritagebot/models/community_submission.dart';
 import 'package:heritagebot/models/heritage_place.dart';
 import 'package:heritagebot/models/user_profile.dart';
+import 'package:heritagebot/services/language_service.dart';
 
 import 'heritagebot_test_harness.dart';
 
@@ -181,8 +182,13 @@ bool anyTextMatches(WidgetTester tester, Finder scope, RegExp pattern) =>
     textsUnder(tester, scope).any(pattern.hasMatch);
 
 /// Opens the real Geolocation tab of MainShell and waits for the screen.
+/// The tab label is read in the app's current language (it changes when the
+/// tourist switches language, e.g. to Filipino).
 Future<void> openGeolocationTab(WidgetTester tester) async {
-  await tapNavDestination(tester, en('geolocation'));
+  await tapNavDestination(
+    tester,
+    appText(LanguageController.current.value.code, 'geolocation'),
+  );
   await pumpUntilFound(tester, find.byType(app.GeolocationScreen));
 }
 
@@ -257,7 +263,7 @@ List<String> bookmarkedSiteNames(WidgetTester tester) => tester
       of: find.byType(app.BookmarkedSitesScreen),
       matching: find.byType(ListTile),
     ))
-    .map((tile) => (tile.title is Text) ? (tile.title as Text).data ?? '' : '')
+    .map((tile) => labelOf(tile.title) ?? '')
     .where((name) => name.isNotEmpty)
     .toList();
 

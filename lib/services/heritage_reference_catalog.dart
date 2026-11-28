@@ -26,8 +26,10 @@ class HeritageReferenceCatalog {
       siteId: 'casa_gorordo',
       title: 'Casa Gorordo Museum: historical and cultural context',
       sourceTitle: 'Casa Gorordo Museum — About Us',
-      sourceUrl: 'https://www.casagorordomuseum.org/?elementor_library=about-hmag',
-      content: 'Casa Gorordo is a house museum in the historic Pari-an area '
+      sourceUrl:
+          'https://www.casagorordomuseum.org/?elementor_library=about-hmag',
+      content:
+          'Casa Gorordo is a house museum in the historic Pari-an area '
           'of Cebu City. The museum preserves and interprets the heritage of '
           'a Cebuano household. Casa Gorordo was recognized as a National '
           'Historical Landmark in 1991.',
@@ -36,9 +38,12 @@ class HeritageReferenceCatalog {
       id: 'casa_gorordo_nhcp',
       siteId: 'casa_gorordo',
       title: 'Casa Gorordo: National Historical Landmark record',
-      sourceTitle: 'National Historical Commission of the Philippines — Casa Gorordo',
-      sourceUrl: 'https://philhistoricsites.nhcp.gov.ph/registry_database/casa-gorordo/',
-      content: 'The National Historical Commission of the Philippines registry '
+      sourceTitle:
+          'National Historical Commission of the Philippines — Casa Gorordo',
+      sourceUrl:
+          'https://philhistoricsites.nhcp.gov.ph/registry_database/casa-gorordo/',
+      content:
+          'The National Historical Commission of the Philippines registry '
           'identifies Casa Gorordo in Cebu as a National Historical Landmark. '
           'The landmark designation is documented by the national registry.',
     ),
@@ -46,9 +51,12 @@ class HeritageReferenceCatalog {
       id: 'fort_san_pedro_nhcp',
       siteId: 'fort_san_pedro',
       title: 'Fort San Pedro: documented historical marker',
-      sourceTitle: 'National Historical Commission of the Philippines — Fort San Pedro',
-      sourceUrl: 'https://philhistoricsites.nhcp.gov.ph/registry_database/fort-san-pedro/',
-      content: 'Fort San Pedro in Cebu City is a historic fortification. '
+      sourceTitle:
+          'National Historical Commission of the Philippines — Fort San Pedro',
+      sourceUrl:
+          'https://philhistoricsites.nhcp.gov.ph/registry_database/fort-san-pedro/',
+      content:
+          'Fort San Pedro in Cebu City is a historic fortification. '
           'Its historical marker records that a 1739 official report '
           'described the fort as triangular in shape and made of stone '
           'and mortar.',
@@ -59,7 +67,8 @@ class HeritageReferenceCatalog {
       title: 'Heritage of Cebu Monument in Pari-an',
       sourceTitle: 'Cebu Provincial Government — History of Cebu',
       sourceUrl: 'https://www.cebu.gov.ph/history/',
-      content: 'The Cebu Provincial Government heritage trail identifies '
+      content:
+          'The Cebu Provincial Government heritage trail identifies '
           'the Heritage of Cebu Monument as a cultural heritage stop in '
           'the historic Pari-an district of Cebu City.',
     ),
@@ -69,7 +78,8 @@ class HeritageReferenceCatalog {
       title: 'Heritage of Cebu Monument and sculptural history',
       sourceTitle: 'MyCebu.ph — Heritage of Cebu Monument',
       sourceUrl: 'https://www.mycebu.ph/article/hertiage-of-cebu-monument/',
-      content: 'The Heritage of Cebu Monument is a sculptural work in '
+      content:
+          'The Heritage of Cebu Monument is a sculptural work in '
           'Cebu City’s Pari-an district. The monument was designed by '
           'Filipino sculptor Eduardo Castrillo and depicts scenes '
           'associated with historical events in Cebu.',

@@ -74,7 +74,7 @@ void main() {
       'backupErrorVisible':
           finished &&
           messages.any((m) => m.startsWith('Database backup failed:')) &&
-          storage.documentsPathRequests > 0 &&
+          storage.storageRequests > 0 &&
           '$settings' == settingsBefore,
     };
     printOnFailure(
